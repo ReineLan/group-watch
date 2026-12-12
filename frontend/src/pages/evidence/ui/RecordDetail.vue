@@ -13,7 +13,7 @@ const {api,notify}=useSession(),{records,load,profileFor}=useEvidence()
 const record=computed(()=>records.value.find(r=>r.id===props.id)),profile=computed(()=>record.value?profileFor(record.value):{})
 const deleting=ref(false),busy=ref(false),error=ref(''),image=ref(null)
 watch(()=>props.id,()=>{deleting.value=false;error.value='';image.value=null})
-async function remove(){if(busy.value)return;busy.value=true;error.value='';try{await api('/api/records/'+encodeURIComponent(props.id),{},{method:'DELETE',evidence:true});window.dispatchEvent(new Event('workbench-backups-changed'));deleting.value=false;emit('close');notify('档案已删除，删除前已自动备份');await load().catch(()=>{})}catch(e){error.value=e.message}finally{busy.value=false}}
+async function remove(){if(busy.value)return;busy.value=true;error.value='';try{await api('/api/records/'+encodeURIComponent(props.id),{},{method:'DELETE',evidence:true});window.dispatchEvent(new Event('workbench-backups-changed'));deleting.value=false;emit('close');notify('档案已删除，可从操作历史撤销');await load().catch(()=>{})}catch(e){error.value=e.message}finally{busy.value=false}}
 function edit(){emit('edit',record.value)}
 </script>
 <template>
@@ -24,7 +24,7 @@ function edit(){emit('edit',record.value)}
 
 </div>
 <div class="modal-footer"><button class="delete-link" id="ev-delete-record" @click="deleting=true;error=''">删除记录</button><button class="button" id="ev-detail-done" @click="emit('close')">关闭</button><button class="button primary" id="ev-edit-record" @click="edit">编辑记录</button></div></div></template></ModalDialog>
-<ModalDialog id="ev-confirm-dialog" :open="deleting&&!!record" label="确认删除档案" @close="!busy&&(deleting=false)"><div class="confirm-content"><h2>删除这份档案？</h2><p>这条处理记录及其证据将从档案中移除。删除前会自动备份。</p><div><button class="button" :disabled="busy" @click="deleting=false">保留档案</button><button class="button danger" id="ev-confirm-delete" :disabled="busy" @click="remove">确认删除</button></div><p role="alert">{{error}}</p></div></ModalDialog>
+<ModalDialog id="ev-confirm-dialog" :open="deleting&&!!record" label="确认删除档案" @close="!busy&&(deleting=false)"><div class="confirm-content"><h2>删除这份档案？</h2><p>这条处理记录及其证据将从档案中移除。可从操作历史撤销本次删除。</p><div><button class="button" :disabled="busy" @click="deleting=false">保留档案</button><button class="button danger" id="ev-confirm-delete" :disabled="busy" @click="remove">确认删除</button></div><p role="alert">{{error}}</p></div></ModalDialog>
 <ModalDialog id="ev-lightbox" :open="!!image" label="证据图片" @close="image=null"><template v-if="image"><button class="lightbox-close" aria-label="关闭图片" @click="image=null">×</button><img id="ev-lightbox-image" :src="localUrl(image.url)" alt="证据原图"></template></ModalDialog>
 </template>
 <style scoped>

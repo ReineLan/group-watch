@@ -162,6 +162,38 @@ def test_low_confidence_is_unresolved():
     assert validate_results(json.dumps({'results':[result(confidence=.6)]}),[case()])['a']['state']=='unsure'
 
 
+def test_clear_mention_can_explain_reply_without_using_others_as_evidence():
+    mention = case() | dict(rule='mention', mention_posts=[dict(message_id='2', user_id=2)])
+    def review(verdict, ids, candidate=mention):
+        row = result(verdict=verdict, evidence_ids=ids)
+        return validate_results(json.dumps({'results':[row]}), [candidate])['a']
+    assert review('clear', ['2','1'])['evidence'] == ['1']
+    assert review('clear', [])['state'] == 'clear'
+    for verdict, ids in [('violation',['1','2']), ('clear',['2']), ('clear',['1','3']), ('clear',[1])]:
+        with pytest.raises(ValueError):
+            review(verdict, ids)
+    with pytest.raises(ValueError):
+        review('clear', ['1','2'], case())
+
+
+def test_mixed_review_only_retries_invalid_row(tmp_path):
+    async def run():
+        monitor=Monitor(config(tmp_path,ds_key=SecretStr('fake')))
+        assert monitor.ingest(event(text='123456 进群领取')) == 2
+        first, second = case_rows(monitor.store)
+        rows = [result(id=second['id'], evidence_ids=['unknown']), result(id=first['id'])]
+        def handler(req):
+            return httpx.Response(200,json={'choices':[{'finish_reason':'stop','message':{'content':json.dumps({'results':rows})}}]})
+        monitor.client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        await monitor.review_once()
+        assert [c['id'] for c in monitor.store.cases()] == [first['id']]
+        remaining, = monitor.store.window_state.candidates.values()
+        assert remaining['id'] == second['id'] and remaining['attempts'] == 1
+        assert remaining['next_try'] > time.time()
+        await monitor.stop()
+    asyncio.run(run())
+
+
 def test_snowluma_status_guard(tmp_path):
     onebot=tmp_path/'onebot.json'
     cfg=tmp_path/'config.json'

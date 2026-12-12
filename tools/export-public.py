@@ -11,7 +11,7 @@ ROOT_FILES = {'AGENTS.md', 'README.md', 'CONTRIBUTING.md', 'LICENSE', 'THIRD_PAR
               'MANIFEST.in', 'pyproject.toml', 'uv.lock', '.gitignore', '.gitattributes'}
 PUBLIC_FILES = {'data/README.md', 'config/.env.example', 'config/config.example.json',
                 'deploy/config.cloud.example.json', 'deploy/snowluma/.env.example',
-                'deploy/snowluma/compose.yaml', 'deploy/systemd/group-watch.service'}
+                'deploy/snowluma/compose.yaml', 'deploy/snowluma/qq_guard.py', 'deploy/systemd/group-watch.service'}
 SOURCE_DIRS = {'src', 'tests', 'tools', 'frontend', '.github'}
 
 

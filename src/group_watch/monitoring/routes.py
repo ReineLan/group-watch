@@ -35,8 +35,12 @@ def install(app, cfg, monitor, chat, auth, started, evidence=None):
     async def status():
         tasks = [{'done':t.done(), 'cancelled':t.cancelled()} for t in monitor.tasks]
         qq_port = urlsplit(cfg.ws_url).port or (443 if cfg.ws_url.startswith('wss:') else 80) if cfg.ws_url else None
-        return dict(connected=monitor.connected, qq_port=qq_port, last_event=monitor.last_event, last_message=monitor.last_message,
-                    error=monitor.error, review_error=monitor.review_error, notify_error=monitor.notify_error,
+        link = monitor.connection
+        problem = link.problem if monitor.connected else ''
+        return dict(connected=monitor.connected and not problem, qq_port=qq_port,
+                    last_event=monitor.last_event, last_qq_event=link.last_event, last_message=monitor.last_message,
+                    error=problem or monitor.error,
+                    review_error=monitor.review_error, notify_error=' / '.join(filter(None, (monitor.notify_error, link.error))),
                     ds_configured=bool(cfg.ds_key.get_secret_value()), push_configured=bool(push_recipients(cfg)),
                     push_enabled=cfg.pushplus_enabled, started=started, ds_model=cfg.ds_model,
                     group_names={str(g):monitor.directory.name(g) for g in monitor.directory.group_ids},

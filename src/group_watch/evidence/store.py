@@ -4,10 +4,11 @@ from group_watch.utils.images import webp
 from group_watch.evidence.profiles import ProfileCache
 from group_watch.evidence.domain import normalize_account, now, suggestion
 from group_watch.utils.sqlite import connect
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import base64
 import hashlib
 import json
+import logging
 from pathlib import Path
 import re
 import threading
@@ -27,6 +28,7 @@ class RecordStore:
         self.profiles = None
         self.groups = None
         self.source_profile = None
+        self._verified_latest = None
 
     def connect(self):
         return connect(self.db_path, timeout=30, close_on_exit=True)
@@ -53,6 +55,8 @@ class RecordStore:
         self.uploads = self.data / 'uploads'
         self.db_path = self.data / 'evidence.sqlite3'
         self.init_db()
+        self._verified_latest = None
+        self._ensure_latest()
         self.get_profiles().resume()
 
     def close(self):
@@ -158,6 +162,7 @@ class RecordStore:
             inputs=body.get('records') if batch else [body]
             if not isinstance(inputs,list) or not 1<=len(inputs)<=50:
                 raise ValueError('一次可登记1至50名成员')
+            self._ensure_latest()
             existing=self.get_records()
             prepared=[]
             seen=set()
@@ -185,8 +190,8 @@ class RecordStore:
                                 images=self.store_images(item.get('images',[]),old['images'] if old else [],written,record_id),
                                 created_at=old['created_at'] if old else now().isoformat(),updated_at=now().isoformat())
                     prepared.append((record,old))
-                archive=self.backup('before-edit' if any(old for _,old in prepared) else 'before-create')
-                with self.connect() as db:
+                label = 'edit' if any(old for _,old in prepared) else 'create'
+                with self._operation(label) as (db, archive):
                     for row,old in prepared:
                         if self.profiles:
                             self.profiles.invalidate(row['id'])
@@ -199,6 +204,7 @@ class RecordStore:
                 for target in written:
                     target.unlink(missing_ok=True)
                 raise
+            self._snapshot_committed()
             try:
                 self.queue_profiles([r for r,_ in prepared])
             except (RuntimeError,OSError):
@@ -222,12 +228,13 @@ class RecordStore:
                 raise ValueError('规则备注过长')
             names.add(reason)
             rules.append({'id': uuid.uuid4().hex, 'reason': reason, 'steps': steps, 'notes': notes})
-        with self.lock:
-            archive = self.backup('before-rules')
-            with self.connect() as db:
+        with self.lock, self.get_profiles().lock:
+            self._ensure_latest()
+            with self._operation('rules') as (db, archive):
                 self.audit(db, '更新处理规则', detail={'before': self.get_rules(), 'after': rules, 'backup': archive.name})
                 db.execute('DELETE FROM rules')
                 db.executemany('INSERT INTO rules VALUES(?,?,?,?)', [(r['id'], r['reason'], json.dumps(r['steps'], ensure_ascii=False), r['notes']) for r in rules])
+            self._snapshot_committed()
         return {'count': len(rules)}
 
     def overview(self):
@@ -252,11 +259,74 @@ class RecordStore:
             record=next((r for r in self.get_records() if r['id']==record_id),None)
             if not record:
                 return None
-            archive=self.backup('before-delete')
-            with self.connect() as db:
+            self._ensure_latest()
+            with self._operation('delete') as (db, archive):
                 db.execute('DELETE FROM records WHERE id=?',(record_id,))
                 self.audit(db,'删除记录',record_id,dict(before=record,backup=archive.name))
+            self._snapshot_committed()
             return dict(ok=True,backup=archive.name)
+
+    def _latest_key(self):
+        from group_watch.evidence.archives import operation_id
+        stat = (self.data / 'latest.tar.zst').stat()
+        with self.connect() as db:
+            return operation_id(db), stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    def _write_latest(self):
+        from group_watch.evidence.archives import create_backup
+        profiles = self.get_profiles()
+        # Never cache a key for a profile update newer than the archived DB.
+        with profiles.lock:
+            create_backup(self.data, self.connect, profiles, 'latest', latest=True)
+            self._verified_latest = self._latest_key()
+
+    def _ensure_latest(self):
+        """Seed once on upgrade, or repair a missing, stale or damaged snapshot."""
+        from group_watch.evidence.archives import verify_archive
+        latest = self.data / 'latest.tar.zst'
+        if latest.is_symlink():
+            raise ValueError('最新快照不能是符号链接')
+        if latest.is_file():
+            key = self._latest_key()
+            if key == self._verified_latest:
+                return
+            try:
+                if verify_archive(latest).get('operation_id') == key[0]:
+                    self._verified_latest = key
+                    return
+            except (ValueError, KeyError, TypeError, AttributeError):
+                pass
+        self._write_latest()
+
+    @contextmanager
+    def _operation(self, label):
+        # Reuse the last verified archive. Atomic replacement of latest after
+        # commit leaves this link pointing at the previous, immutable contents.
+        folder = self.data / 'backups'
+        folder.mkdir(exist_ok=True)
+        undo = folder / f'{now():%Y%m%d-%H%M%S}-before-{label}-{uuid.uuid4().hex[:8]}.tar.zst'
+        undo.hardlink_to(self.data / 'latest.tar.zst')
+        try:
+            with self.connect() as db:
+                yield db, undo
+        except BaseException:
+            undo.unlink(missing_ok=True)
+            raise
+
+    def _snapshot_committed(self):
+        """Under the writer lock, after commit and outside any media cleanup."""
+        from group_watch.evidence.archives import rotate_backups
+        try:
+            self._write_latest()
+        except Exception as exc:
+            # Reporting a failed write here could cause a duplicate submission.
+            logging.getLogger(__name__).error(
+                '留证操作已提交，最新快照写入失败，原快照未替换 (%s)', type(exc).__name__)
+
+        try:
+            rotate_backups(self.data)
+        except OSError as exc:
+            logging.getLogger(__name__).error('留证历史快照轮换失败 (%s)', type(exc).__name__)
 
     def backup(self, label='manual'):
         from group_watch.evidence.archives import create_backup
@@ -276,12 +346,13 @@ class RecordStore:
         with self.lock, tempfile.TemporaryDirectory(prefix='.rollback-',dir=self.data) as temporary:
             restored=Path(temporary)/'snapshot'
             restore_archive(self.backup_path(name),restored)
-            safety=self.backup('before-rollback')
             self.close()
             staged=RecordStore(restored)
             # Only the current schema is accepted. No startup schema conversion.
             changed=[]
             try:
+                # Finish profile writes before choosing the undo snapshot.
+                self._ensure_latest()
                 for folder in ('uploads','avatars'):
                     for source in (restored/folder).glob('*.webp'):
                         target=self.data/folder/source.name
@@ -289,7 +360,7 @@ class RecordStore:
                         previous=target.read_bytes() if target.exists() else None
                         changed.append((target,previous))
                         self._replace_file(target,source.read_bytes())
-                with staged.connect() as source,self.connect() as db:
+                with staged.connect() as source, self._operation('rollback') as (db, safety):
                     db.execute('BEGIN IMMEDIATE')
                     for table in ('records','rules'):
                         columns=[r[1] for r in db.execute(f'PRAGMA table_info({table})')]
@@ -298,6 +369,7 @@ class RecordStore:
                         db.executemany(f'INSERT INTO {table} VALUES ({",".join("?" for _ in columns)})',rows)
                     self.audit(db,'回退留证备份',detail=dict(restored_backup=name,backup=safety.name))
                 changed.clear()
+                self._snapshot_committed()
             finally:
                 for target,previous in reversed(changed):
                     if previous is None:

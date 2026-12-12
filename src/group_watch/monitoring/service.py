@@ -1,6 +1,7 @@
 from group_watch.ds.quota import AutomaticQuota
 from group_watch.settings import push_recipients
 from group_watch.monitoring.feedback import Feedback
+from group_watch.monitoring.connection import ConnectionAlerts
 from group_watch.sources.registry import Sources
 from group_watch.sources.qq import QQ
 from group_watch.monitoring.store import Store
@@ -15,6 +16,7 @@ import contextlib
 import html
 import json
 import hashlib
+import sys
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -38,7 +40,9 @@ abuse/lanyin_attack：指出攻击对象和候选本人的证据。分清针对�
 repeated_media 表示候选证据里同一媒体在不同消息出现的次数和首尾秒数；同一媒体重复属于送审线索，需结合对话判断。
 只输出JSON对象 {"results":[{"id":"候选id","verdict":"violation|clear|unsure",
 "confidence":0.0,"reason":"中文理由，说明上下文与证据","evidence_ids":["原始消息id"]}]}。
-必须每个候选恰好一个结果；violation 必须引用该候选本人发言的原始证据id。
+每个候选恰好输出一个结果。clear 和 unsure 的 evidence_ids 固定为 []。
+violation 的 evidence_ids 必须非空，只能从当前候选的 evidence 数组原样选择字符串 ID。
+mention_context 中的原帖和引文仅用于判断接话，可在 reason 中解释，禁止写入 evidence_ids。
 confidence 是0到1的数值。不得把疑点当事实。'''
 SYSTEM += '''\n输入包含共享 messages 消息表和 candidates 候选表。每个候选的 context_keys 按顺序引用消息表的 key。
 同一消息可以是多个候选的上下文，不代表它在所有候选中都违规。先理解共享对话，再逐规则判断，每个候选id仅输出一次。
@@ -103,34 +107,49 @@ def review_payload(batch):
     return dict(messages=list(messages.values()), candidates=candidates)
 
 
-def validate_results(body, batch):
-    from math import isfinite
+def review_rows(body, batch):
     value = json.loads(body)
     rows = value.get('results') if isinstance(value, dict) else None
     if not isinstance(rows, list) or len(rows) != len(batch):
         raise ValueError('DS结果数量不匹配')
-    expected = {x['id']: x for x in batch}
+    expected = {x['id'] for x in batch}
     parsed = {}
     for row in rows:
-        if not isinstance(row, dict) or row.get('id') not in expected or row['id'] in parsed:
+        if not isinstance(row, dict) or not isinstance(row.get('id'), str) or row['id'] not in expected or row['id'] in parsed:
             raise ValueError('DS返回未知或重复候选')
-        case = expected[row['id']]
-        confidence = row.get('confidence')
-        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not isfinite(confidence) or not 0 <= confidence <= 1:
-            raise ValueError('DS置信度无效')
-        verdict = row.get('verdict')
-        if verdict not in ('violation', 'clear', 'unsure') or not isinstance(row.get('reason'), str) or not row['reason'].strip():
-            raise ValueError('DS结果格式无效')
-        evidence = row.get('evidence_ids')
-        own_ids = {m['message_id'] for m in case['context'] if m['user_id'] == case['user_id']}
-        if not isinstance(evidence, list) or any(not isinstance(x,str) for x in evidence) or not set(evidence) <= set(case['evidence']) & own_ids:
-            raise ValueError('DS引用不存在或非本人证据')
-        if verdict == 'violation' and not evidence:
-            raise ValueError('DS违规结论缺少证据')
-        if confidence < .8:
-            verdict = 'unsure'
-        parsed[row['id']] = dict(state=verdict, reason=row['reason'][:1500], confidence=confidence, evidence=evidence, error='')
+        parsed[row['id']] = row
     return parsed
+
+
+def validate_result(row, case):
+    confidence = row.get('confidence')
+    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
+        raise ValueError('DS置信度无效')
+    verdict = row.get('verdict')
+    if verdict not in ('violation', 'clear', 'unsure') or not isinstance(row.get('reason'), str) or not row['reason'].strip():
+        raise ValueError('DS结果格式无效')
+    evidence = row.get('evidence_ids')
+    own_ids = {m['message_id'] for m in case['context'] if m['user_id'] == case['user_id']}
+    if not isinstance(evidence, list) or any(not isinstance(x,str) for x in evidence):
+        raise ValueError('DS证据 ID 格式无效')
+    allowed = set(case['evidence']) & own_ids
+    # Some clear replies cite both sides. Only discard known original posts
+    # when the candidate's own evidence is also present.
+    if verdict == 'clear' and case.get('rule') == 'mention' and allowed.intersection(evidence):
+        posts = {m['message_id'] for m in case.get('mention_posts', [])}
+        evidence = [mid for mid in evidence if mid not in posts or mid in allowed]
+    if not set(evidence) <= allowed:
+        raise ValueError('DS引用不存在或非本人证据')
+    if verdict == 'violation' and not evidence:
+        raise ValueError('DS违规结论缺少证据')
+    if confidence < .8:
+        verdict = 'unsure'
+    return dict(state=verdict, reason=row['reason'][:1500], confidence=confidence, evidence=evidence, error='')
+
+
+def validate_results(body, batch):
+    rows = review_rows(body, batch)
+    return {case['id']: validate_result(rows[case['id']], case) for case in batch}
 
 
 def review_failure(exc):
@@ -146,7 +165,7 @@ def review_failure(exc):
     if isinstance(exc, ValueError) and str(exc) in {
         'DS输出达到长度上限', 'DS输出未完整结束', 'DS结果数量不匹配',
         'DS返回未知或重复候选', 'DS置信度无效', 'DS结果格式无效',
-        'DS引用不存在或非本人证据', 'DS违规结论缺少证据',
+        'DS引用不存在或非本人证据', 'DS违规结论缺少证据', 'DS证据 ID 格式无效',
     }:
         return str(exc)
     return 'DS返回结构不符合复核要求'
@@ -167,6 +186,7 @@ class Monitor:
         self.manual_feedback_tasks = {}
         self.feedback = Feedback(self.store, self.dispatch_feedback)
         self.connected = False
+        self.connection = ConnectionAlerts()
         self.last_event = None
         self.last_message = None
         self.error = ''
@@ -306,21 +326,33 @@ class Monitor:
             finish = body['choices'][0].get('finish_reason')
             if finish != 'stop':
                 raise ValueError('DS输出达到长度上限' if finish == 'length' else 'DS输出未完整结束')
-            results = validate_results(body['choices'][0]['message']['content'], batch)
-            for case_id, fields in results.items():
-                case = next(case for case in batch if case['id'] == case_id)
-                if not store.is_whitelisted(case['group_id'], case['user_id']):
-                    store.update(case_id, **fields)
-                else:
-                    store.window_state.candidates.pop(case_id, None)
-            self.review_error = ''
+            rows = review_rows(body['choices'][0]['message']['content'], batch)
         except (httpx.HTTPError, KeyError, IndexError, ValueError, TypeError) as exc:
-            # Avoid exception strings: URLs/headers can contain credentials.
-            self.review_error = review_failure(exc)+'；保留待复核并退避重试'
-            LOG.warning('DS复核失败：{}；候选数={}', review_failure(exc), len(batch))
-            for case in batch:
+            self._retry_review(batch, exc, now)
+            return
+        self.review_error = ''
+        for case in batch:
+            case_id = case['id']
+            if case_id not in store.window_state.candidates:
+                continue
+            if store.is_whitelisted(case['group_id'], case['user_id']):
+                store.window_state.candidates.pop(case_id, None)
+                continue
+            try:
+                fields = validate_result(rows[case_id], case)
+            except ValueError as exc:
+                self._retry_review([case], exc, now)
+                continue
+            store.update(case_id, **fields)
+
+    def _retry_review(self, batch, exc, now):
+        # Avoid exception strings: URLs/headers can contain credentials.
+        self.review_error = review_failure(exc)+'；保留待复核并退避重试'
+        LOG.warning('DS复核失败：{}；候选数={}', review_failure(exc), len(batch))
+        for case in batch:
+            if case['id'] in self.store.window_state.candidates:
                 tries = case['attempts']+1
-                store.update(case['id'], attempts=tries, next_try=now+min(3600, 30*2**min(tries,7)), error=self.review_error)
+                self.store.update(case['id'], attempts=tries, next_try=now+min(3600, 30*2**min(tries,7)), error=self.review_error)
 
     async def notify_once(self):
         cfg, store, now = self.cfg, self.store, time.time()
@@ -378,23 +410,34 @@ class Monitor:
                 self.error = '尚未配置 SnowLuma WebSocket'
                 await asyncio.sleep(5)
                 continue
+            port = urlsplit(self.cfg.ws_url).port or (443 if self.cfg.ws_url.startswith('wss:') else 80)
             try:
                 headers = {'Authorization':'Bearer '+self.cfg.ws_token.get_secret_value()} if self.cfg.ws_token.get_secret_value() else {}
                 async with websockets.connect(self.cfg.ws_url, additional_headers=headers, proxy=None, open_timeout=10,
                                                ping_interval=20, ping_timeout=20, max_size=262144, max_queue=32) as ws:
+                    self.connection.reset_heartbeat()
                     self.connected, self.error, delay = True, '', 1
+                    LOG.info('OneBot 连接建立，端口 {}', port)
                     async for raw in ws:
                         try:
                             event = json.loads(raw)
                             if isinstance(event, dict):
+                                self.connection.observe(event)
                                 self.ingest(event)
                         except (ValueError, TypeError):
                             self.error = '忽略无效OneBot事件'
-            except (OSError, TimeoutError, websockets.exceptions.WebSocketException):
-                port = urlsplit(self.cfg.ws_url).port or (443 if self.cfg.ws_url.startswith('wss:') else 80)
-                self.error = f'SnowLuma连接断开，正在重连；请检查 {port} 端口，离线期间消息可能缺失'
+                    cause = '正常关闭'
+            except (OSError, TimeoutError, websockets.exceptions.WebSocketException) as exc:
+                cause = type(exc).__name__
             finally:
+                was_connected = self.connected
                 self.connected = False
+            if was_connected:
+                last = self.connection.last_event
+                LOG.warning('OneBot 连接断开，类型 {}，关闭码 {}，最近事件 {}', cause,
+                            getattr(ws, 'close_code', None),
+                            datetime.fromtimestamp(last).isoformat(timespec='seconds') if last else '无')
+            self.error = f'SnowLuma 连接断开，正在重连。请检查 QQ 登录状态和 {port} 端口，离线期间消息可能缺失'
             await asyncio.sleep(delay)
             delay = min(60, delay*2)
 
@@ -465,6 +508,11 @@ class Monitor:
         if self.client is None:
             self.client = httpx.AsyncClient(timeout=90, trust_env=False)
         self.tasks = [asyncio.create_task(self.receive()), asyncio.create_task(self.work()), asyncio.create_task(self.directory_loop()), asyncio.create_task(self.feedback_loop())]
+        if self.cfg.ws_url:
+            self.tasks.append(asyncio.create_task(self.connection.run(self)))
+            if sys.platform == 'linux':
+                from group_watch.monitoring.resources import record_resources
+                self.tasks.append(asyncio.create_task(record_resources(self)))
 
     async def stop(self):
         tasks = [*self.tasks, *self.manual_feedback_tasks.values()]

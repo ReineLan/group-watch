@@ -16,6 +16,96 @@ class ArchiveTests(unittest.TestCase):
   return dict(group_id=100000001,member_id='12345',event_date='2026-10-24',reason='回归验证',punishment='警告',operator='测试',nickname='测试成员',images=[dict(data=PNG,name='证据.png')])
  def save(self):
   self.store.save_records(self.record());return self.store.backup()
+ def test_delete_undo_preserves_background_profile_and_avatar(self):
+  self.store.save_records(self.record()|{'nickname':None})
+  row=self.store.get_records()[0]
+  profiles=self.store.get_profiles()
+  profiles.generations[row['id']]=1
+  profiles.complete(row,1,'nickname',dict(nickname='example',card='群名片',nickname_status=1))
+  avatar=next(self.store.uploads.glob('*.webp')).read_bytes()
+  profiles.complete(row,1,'avatar',dict(avatar_status=1),avatar)
+  saved=self.store.get_records()[0]
+  self.assertEqual((saved['nickname_status'],saved['avatar_status']),(1,1))
+  undo=self.store.delete_record(row['id'])['backup']
+  with Archive(self.store.backup_path(undo)) as archive:
+   self.assertEqual(archive.read(saved['avatar_url'].lstrip('/')),avatar)
+  self.store.rollback(undo)
+  self.assertEqual(self.store.get_records(),[saved])
+
+ def test_latest_is_committed_restorable_and_never_an_undo_target(self):
+  latest=self.store.data/'latest.tar.zst'
+  def check(index):
+   restored=self.root/f'state-{index}'
+   restore_archive(latest,restored)
+   state=RecordStore(restored)
+   self.assertEqual(state.get_records(),self.store.get_records())
+   self.assertEqual(state.get_rules(),self.store.get_rules())
+   self.assertEqual(len(state.overview()['audit']),index)
+   self.assertEqual(self.store.overview()['backup_count'],index)
+   self.assertEqual(list(self.store.data.glob('*.tar.zst')),[latest])
+   with self.assertRaises(ValueError): self.store.backup_path(latest.name)
+  created=self.store.save_records({'records':[self.record()]},batch=True)
+  check(1)
+  self.store.save_records(self.record()|{'id':created['id'],'reason':'编辑'})
+  check(2)
+  self.store.save_rules({'rules':[{'reason':'规则','steps':['提示']}]})
+  check(3)
+  undo=self.store.delete_record(created['id'])['backup']
+  check(4)
+  self.store.rollback(undo)
+  check(5)
+
+ def test_each_committed_operation_packs_once_and_reuses_previous_snapshot(self):
+  from group_watch.evidence.archives import create_backup
+  latest=self.store.data/'latest.tar.zst'
+  with patch('group_watch.evidence.archives.create_backup',wraps=create_backup) as pack:
+   self.store.initialize(self.store.data)
+   self.assertEqual(pack.call_count,0)
+   def once(operation):
+    previous=latest.stat().st_ino
+    pack.reset_mock()
+    result=operation()
+    self.assertEqual(pack.call_count,1)
+    self.assertTrue(pack.call_args.kwargs['latest'])
+    undo=self.store.backup_path(self.store.overview()['audit'][0]['backup'])
+    self.assertEqual(undo.stat().st_ino,previous)
+    self.assertNotEqual(latest.stat().st_ino,previous)
+    return result
+   row=once(lambda:self.store.save_records(self.record()))
+   once(lambda:self.store.save_records(self.record()|{'id':row['id'],'reason':'编辑'}))
+   once(lambda:self.store.save_rules({'rules':[{'reason':'规则','steps':[]}]}))
+   undo=once(lambda:self.store.delete_record(row['id']))['backup']
+   once(lambda:self.store.rollback(undo))
+   once(lambda:self.store.save_records({'records':[self.record()|{'member_id':str(i)} for i in (23456,34567)]},batch=True))
+   self.assertEqual(self.store.overview()['backup_count'],6)
+   self.assertEqual(len(self.store.overview()['audit']),7)
+   pack.reset_mock()
+   with patch.object(self.store,'audit',side_effect=sqlite3.OperationalError):
+    with self.assertRaises(sqlite3.OperationalError):self.store.save_records(self.record())
+   pack.assert_not_called()
+   self.assertEqual(self.store.overview()['backup_count'],6)
+
+ def test_latest_failure_never_reverses_a_commit_or_loses_previous_archive(self):
+  latest=self.store.data/'latest.tar.zst'
+  self.store.save_records(self.record())
+  before=latest.read_bytes()
+  with patch.object(self.store,'audit',side_effect=sqlite3.OperationalError):
+   with self.assertRaises(sqlite3.OperationalError):self.store.save_records(self.record())
+  self.assertEqual(latest.read_bytes(),before)
+  from group_watch.evidence.archives import verify_archive
+  def verify(path):
+   if path.name=='latest.tar.zst.part':raise ValueError('injected verification failure')
+   return verify_archive(path)
+  with patch('group_watch.evidence.archives.verify_archive',side_effect=verify),self.assertLogs('group_watch.evidence.store'):
+   self.store.save_records(self.record()|{'member_id':'12346'})
+  self.assertEqual(len(self.store.get_records()),2)
+  self.assertEqual(latest.read_bytes(),before)
+  self.assertFalse(latest.with_name('latest.tar.zst.part').exists())
+  # An earlier publication failure must never cause undo to skip a commit.
+  saved=self.store.get_records()
+  undo=self.store.delete_record(saved[0]['id'])['backup']
+  self.store.rollback(undo)
+  self.assertEqual(self.store.get_records(),saved)
  def test_mutations_publish_verified_undo_snapshots_and_sizes(self):
      created=self.store.save_records(self.record())
      self.store.save_records(self.record()|{'id':created['id'],'reason':'已修改'})
@@ -109,10 +199,11 @@ class ArchiveTests(unittest.TestCase):
   with patch.object(self.store,'audit',side_effect=RuntimeError('transaction failed')):
    with self.assertRaises(RuntimeError):self.store.rollback(snapshot.name)
   self.assertEqual(image.read_bytes(),changed)
+  self.assertEqual(self.store.overview()['backup_count'],2)
   result=self.store.rollback(snapshot.name)
   self.assertEqual(image.read_bytes(),original)
   self.assertTrue(result['ok'])
   self.assertTrue(self.store.backup_path(result['backup']).is_file())
-  self.assertEqual(len(list((self.store.data/'backups').glob('*.tar.zst'))),4)
+  self.assertEqual(len(list((self.store.data/'backups').glob('*.tar.zst'))),3)
 
 if __name__=='__main__':unittest.main()

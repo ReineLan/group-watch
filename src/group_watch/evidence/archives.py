@@ -72,16 +72,37 @@ def rotate_backups(data, keep=5):
     return removed
 
 
-def create_backup(data, connect, profiles, label, *, rotate=True, compressed=True):
-    folder = data / 'backups'
+def operation_id(db):
+    # The last audit row includes a unique undo filename, even after a rollback.
+    row = db.execute('SELECT id, detail FROM audit ORDER BY id DESC LIMIT 1').fetchone()
+    digest = hashlib.sha256(json.dumps(list(row) if row else []).encode())
+    # ProfileCache completes and retries independently of the operation audit.
+    # Include the avatar reference (content hash), states and timestamps as well
+    # as display values. Order must agree between live and backed-up SQLite.
+    for profile in db.execute(
+        'SELECT id,nickname,card,nickname_status,nickname_at,avatar_status,avatar_at,avatar_url '
+        'FROM records ORDER BY id'
+    ):
+        digest.update(json.dumps(list(profile), ensure_ascii=False).encode())
+    return digest.hexdigest()
+
+
+def create_backup(data, connect, profiles, label, *, rotate=True, compressed=True, latest=False):
+    # The current state is not an undo target and must not consume a rotation slot.
+    folder = data if latest else data / 'backups'
     folder.mkdir(exist_ok=True)
-    label = re.sub('[^a-z0-9-]', '-', label.lower())[:40]
-    target = folder / (f'{now():%Y%m%d-%H%M%S}-{label}-{uuid.uuid4().hex[:8]}' + ('.tar.zst' if compressed else '.tar'))
+    if latest:
+        target = folder / 'latest.tar.zst'
+    else:
+        label = re.sub('[^a-z0-9-]', '-', label.lower())[:40]
+        target = folder / (f'{now():%Y%m%d-%H%M%S}-{label}-{uuid.uuid4().hex[:8]}' + ('.tar.zst' if compressed else '.tar'))
     part = target.with_name(target.name + '.part')
     manifest = {'format': 'lan-group-evidence/1', 'created_at': now().isoformat(), 'files': {}}
     try:
         with closing(sqlite3.connect(':memory:')) as memory, connect() as db:
             db.backup(memory)
+            if latest:
+                manifest['operation_id'] = operation_id(memory)
             database = memory.serialize()
         with Archive(part, 'w', compressed=compressed) as archive:
             def put(name, raw):
@@ -101,7 +122,7 @@ def create_backup(data, connect, profiles, label, *, rotate=True, compressed=Tru
             archive.writestr('manifest.json', json.dumps(manifest, ensure_ascii=False, indent=2))
         verify_archive(part)
         os.replace(part, target)
-        if rotate:
+        if rotate and not latest:
             rotate_backups(data)
         return target
     finally:

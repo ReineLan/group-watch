@@ -3,6 +3,18 @@ name: group-watch-gateway
 services:
   snowluma:
     image: ${SNOWLUMA_IMAGE:?Set SNOWLUMA_IMAGE to a verified tag or digest}
+    # Keep the image entrypoint, X11 setup and Supervisor process-group control.
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        install -m 0644 /opt/qq_guard.py /usr/local/lib/qq_guard.py
+        sed -i '/^\[program:qq\]/,/^\[/s|^command=qq |command=/usr/bin/python3 -I /usr/local/lib/qq_guard.py |' /etc/supervisord.conf
+        grep -Fq 'command=/usr/bin/python3 -I /usr/local/lib/qq_guard.py ' /etc/supervisord.conf
+        exec /root/start.sh
+    extra_hosts:
+      - "qqpatch.gtimg.cn=127.0.0.1"
+      - "qqpatch.gtimg.cn=::1"
     restart: unless-stopped
     shm_size: 1gb
     cap_add:
@@ -15,6 +27,7 @@ services:
         hard: 1048576
     environment:
       TZ: Asia/Shanghai
+      SNOWLUMA_LOG_FILE_LEVEL: "info"
       SNOWLUMA_ONEBOT_HOST: 0.0.0.0
       SNOWLUMA_WEBUI_HOST: 0.0.0.0
       SNOWLUMA_WEBUI_PORT: "5099"
@@ -23,6 +36,7 @@ services:
       - "127.0.0.1:5099:5099"
       - "127.0.0.1:3001:3001"
     volumes:
+      - ./qq_guard.py:/opt/qq_guard.py:ro
       - gateway-data:/app/data
       - qq-config:/app/.config
       - qq-data:/app/.local/share
