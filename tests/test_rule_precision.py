@@ -39,6 +39,43 @@ def test_ad_needs_action_or_mass_forwarding():
     assert 'ad' in hits('群号 123456789')
 
 
+def test_group_number_needs_disclosure_request_or_invitation():
+    for text in ('群号变了', '我忘了群号', '不记得群号了', '群号。今天直播间有12345人'):
+        assert 'ad' not in hits(text), text
+    for text in ('求群号', '发我群号', '群号在哪', '群号是多少', '谁有群号', '群号？',
+                 '群号发一下', '群号：１２３４５６', '987654是群号', '群号\n987654', '私聊拿群号'):
+        assert 'ad' in hits(text), text
+    assert 'protected_group' in hits('123456')
+    assert {'protected_group', 'ad'} <= hits('群号123456').keys()
+
+
+def test_mass_forwarding_compares_destinations_not_just_hosts():
+    previous = [prior('看这个 https://Example.com/Clip?id=1')]
+    for different in ('https://example.com/clip?id=1', 'https://example.com/Clip?id=2',
+                      'https://example.com/other', 'https://example.com:8443/Clip?id=1'):
+        assert 'ad' not in hits(different, recent=previous)
+    same = 'https://example.com/Clip?id=1'
+    assert 'ad' in hits(same+' 看看', recent=previous)
+    assert 'ad' in hits(same+'，看看', recent=previous)
+    assert 'ad' in hits('https：//examp\u200ble.com/Clip?id=1', recent=previous)
+    assert 'ad' in hits('https://b23.tv/safe '+same, recent=previous)
+    assert 'ad' not in hits(same, recent=[prior(same, user=1)])
+    assert 'ad' in hits('https://example.com/other 私信', recent=previous)
+
+
+def test_titled_shares_are_not_a_domain_wide_exemption():
+    link = 'https://b114514.tv/AbCd123'
+    share = '【歌曲分享】 '+link
+    assert 'ad' not in hits(share, recent=[prior(share)])
+    assert 'ad' not in hits(share+'\n【视频】https://b114514.tv/AbCd456', recent=[prior(share)])
+    for text in (link, share+'?next=other', share.replace('.tv/', '.tv.example/'),
+                 share.replace('b114514', 'sub.b114514'), share.replace('https:', 'http:'),
+                 share+'\nhttps://example.com/promo'):
+        assert 'ad' in hits(text, recent=[prior(text)]), text
+    for text in (share+' 私聊', share+' 加群领福利', share+' 扫码', share+' 加微信', share+' 点击下单'):
+        assert 'ad' in hits(text), text
+
+
 def test_trade_needs_action_near_service_name():
     for text in ('有人用过代充吗', '我想聊聊代购。不相关的建议：加我', '代购不接单'):
         assert 'ad' not in hits(text)

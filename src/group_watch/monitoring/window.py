@@ -1,12 +1,45 @@
 """Bounded messages, candidates and rollback for incoming batches."""
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from copy import deepcopy
 from contextlib import contextmanager
+from statistics import median
 import uuid
 
-from group_watch.monitoring.rules import reply_ids
+from group_watch.monitoring.rules import repeat_key, reply_ids
 
 PROTECTED_POST_WINDOW = 2 * 60 * 60
+
+
+def message_rhythm(context, evidence, user_id):
+    """Measure the observed span before trimming the prompt to nearby messages."""
+    ids = set(evidence)
+    indices = [i for i, row in enumerate(context)
+               if row['user_id'] == user_id and row['message_id'] in ids]
+    if len(indices) < 2 or len(indices) != len(ids):
+        return None
+    rows = [context[i] for i in indices]
+    gaps = [b['time'] - a['time'] for a, b in zip(rows, rows[1:])]
+    comparable = Counter(key for row in rows if (key := repeat_key(row)))
+    others = [r['user_id'] for r in context[indices[0]:indices[-1]+1] if r['user_id'] != user_id]
+    run = longest = 1
+    for a, b in zip(indices, indices[1:]):
+        run = run + 1 if b == a + 1 else 1
+        longest = max(longest, run)
+    stats = dict(
+        count=len(rows), span_seconds=round(rows[-1]['time']-rows[0]['time'], 3),
+        longest_run=longest, other_messages=len(others), other_senders=len(set(others)),
+        own_non_evidence=indices[-1]-indices[0]+1-len(rows)-len(others),
+        min_gap_seconds=round(min(gaps), 3), median_gap_seconds=round(median(gaps), 3),
+        max_gap_seconds=round(max(gaps), 3),
+        image_messages=sum('image' in r.get('media', ()) for r in rows),
+        face_messages=sum(bool({'face','mface','sticker'}.intersection(r.get('media', ()))) for r in rows),
+        text_only_messages=sum(bool(r.get('text','').strip()) and not set(r.get('media', ())) - {'reply'}
+                               for r in rows),
+    )
+    most = max(comparable.values(), default=0)
+    if most > 1:
+        stats['same_content_max'] = most
+    return stats
 
 
 class MessageWindow:
@@ -78,6 +111,8 @@ class MessageWindow:
         ident=uuid.uuid4().hex
         self.candidates[ident]=dict(id=ident,group_id=msg['group_id'],user_id=msg['user_id'],rule=rule,created=now,
             evidence=evidence,context=sorted(selected+neighbors,key=lambda x:x['time']),state='pending',reason='',attempts=0,next_try=0,error='')
+        if rule in ('repeat', 'flood'):
+            self.candidates[ident]['rhythm'] = message_rhythm(context, evidence, msg['user_id'])
         while len(self.candidates)>1000:
             self.candidates.popitem(last=False)
         return ident

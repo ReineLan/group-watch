@@ -16,6 +16,7 @@ from group_watch.monitoring.rules import message_content
 from group_watch.monitoring.service import Monitor
 from group_watch.monitoring.service import validate_results
 from group_watch.monitoring.service import review_payload
+from group_watch.monitoring.service import review_instructions
 from group_watch.settings import Settings
 from group_watch.settings import PushRecipient
 from group_watch.settings import load_settings
@@ -92,6 +93,57 @@ def test_mentions_use_same_group_protected_posts_after_normal_window_expires(tmp
     assert contexts['other-group'] == contexts['expired'] == dict(protected_post_ids=[], quoted_post_ids=[], quote_unavailable=True)
     assert any(row['message_id'] == 'lunch' and row['media'] == ['image'] for row in payload['messages'])
     assert 'private-lunch-id' not in json.dumps(payload) and 'private.test' not in json.dumps(payload)
+    monitor.store.db.close()
+
+
+def test_greetings_need_one_verified_quote_and_no_other_request(tmp_path):
+    monitor = Monitor(config(tmp_path, exempt_users=[100000003]))
+    now = time.time()
+    at = '[CQ:at,qq=100000003]'
+    reply = '[CQ:reply,id=post]'+at
+    monitor.ingest(event('post', '准备休息啦', user=100000003, stamp=now-30), now-30)
+    # Different users keep the rule cooldown from hiding a failed assertion.
+    samples = [
+        (reply+'兰兰晚安！', False), (reply+'好耶[CQ:face,id=2]', False),
+        (reply+'辛苦了~', False), (reply+'注意身体呀', False),
+        (reply+'兰兰圣诞快乐！', False), (reply+'收到', False),
+        (at+'晚安', True), ('[CQ:reply,id=missing]'+at+'晚安', True),
+        (reply+'[CQ:reply,id=other]好耶', True), (reply+'晚安[CQ:image,file=a]', True),
+        (reply+'唱首歌吧', True), (reply+'看私信', True), (reply+'明天有空不', True),
+        (reply+'晚安，明天几点开播', True), (reply+'好耶？', True),
+    ]
+    for i, (text, expected) in enumerate(samples):
+        mid = f'greeting-{i}'
+        monitor.ingest(event(mid, text, user=500+i, stamp=now), now)
+        assert any(c['rule']=='mention' and mid in c['evidence'] for c in case_rows(monitor.store)) == expected, text
+    monitor.store.db.close()
+
+
+def test_repeat_ignores_quote_ids_but_keeps_body_and_media(tmp_path):
+    monitor = Monitor(config(tmp_path, repeat_count=5, flood_count=10))
+    now = time.time()
+    for i in range(5):
+        quote = f'[CQ:reply,id=post{i}]'
+        for user, body in [(1, 'Ａ b C' if i%2 else 'abc'), (2, ''), (3, f'内容{i}'),
+                           (4, '[CQ:image,file=Pic.png]'), (5, '[CQ:image,file=Pic.png]'+str(i))]:
+            monitor.ingest(event(f'{user}-{i}', quote+body, user=user, stamp=now+i), now+i)
+    repeats = [c for c in case_rows(monitor.store) if c['rule']=='repeat']
+    assert {c['user_id'] for c in repeats} == {1, 4}
+    assert all(len(c['evidence']) == 5 for c in repeats)
+    assert all(c['context'][-1]['segments'][0]['type']=='reply' for c in repeats)
+    monitor.store.db.close()
+
+
+def test_media_id_comparison_matches_review_statistics(tmp_path):
+    monitor = Monitor(config(tmp_path, flood_count=5, repeat_count=5))
+    now = time.time()
+    for i, fid in enumerate(['X.png','x.png',' X.png ','x.png','X.png']):
+        monitor.ingest(event(str(i), [{'type':'image','data':{'file':fid}}], stamp=now+i), now+i)
+    payload = review_payload(case_rows(monitor.store))
+    assert [c['rule'] for c in payload['candidates']] == ['flood']
+    assert payload['candidates'][0]['repeated_media'] == [
+        dict(type='image', count=3, span_seconds=4), dict(type='image', count=2, span_seconds=2)]
+    assert 'X.png' not in json.dumps(payload)
     monitor.store.db.close()
 
 
@@ -532,6 +584,61 @@ def test_flood_ten_messages_in_one_minute(tmp_path):
     assert monitor.ingest(event('last',text='最后一句',stamp=now),now)==1
     candidate=case_rows(monitor.store)[0]
     assert candidate['rule']=='flood' and len(candidate['evidence'])==10 and 'outside' not in candidate['evidence']
+    monitor.store.db.close()
+
+
+def test_flood_counts_interleaved_messages_before_context_is_trimmed(tmp_path):
+    monitor = Monitor(config(tmp_path, flood_count=10, repeat_count=5))
+    now = time.time()
+    for i in range(10):
+        stamp = now + 6*i
+        if i:
+            for j in range(2):
+                monitor.ingest(event(f'other-{i}-{j}', f'其他回应{i}', user=50+j, stamp=stamp-2+j), stamp-2+j)
+        media = [{'type':'image','data':{'file':f'private-{i}'}}]*2
+        monitor.ingest(event(str(i), media if i < 9 else '结束', stamp=stamp), stamp)
+    case = next(c for c in case_rows(monitor.store) if c['rule']=='flood' and c['user_id']==123)
+    assert len(case['context']) < 28
+    payload = review_payload([case])
+    row = payload['candidates'][0]
+    assert row['rhythm'] == dict(count=10, span_seconds=54, longest_run=1, other_messages=18,
+        other_senders=2, own_non_evidence=0, min_gap_seconds=6, median_gap_seconds=6,
+        max_gap_seconds=6, image_messages=9, face_messages=0, text_only_messages=1)
+    assert 'repeated_media' not in row and 'private-' not in json.dumps(payload)
+    monitor.store.db.close()
+
+
+def test_repeat_rhythm_uses_evidence_span_and_breaks_on_other_content(tmp_path):
+    monitor = Monitor(config(tmp_path, repeat_count=5, flood_count=10))
+    now = time.time()
+    for i, (seconds, user, text) in enumerate([
+        (0, 77, '之前'), (1, 123, 'A'), (1, 123, 'A'), (2, 123, '其他内容'),
+        (3, 123, 'A'), (4, 77, '回应'), (9, 123, 'A'), (19, 123, 'A'),
+    ]):
+        monitor.ingest(event(str(i), text, user=user, stamp=now+seconds), now+seconds)
+    row = review_payload(case_rows(monitor.store))['candidates'][0]
+    assert row['rule']=='repeat'
+    assert row['rhythm'] == dict(count=5, span_seconds=18, longest_run=2, other_messages=1,
+        other_senders=1, own_non_evidence=1, min_gap_seconds=0, median_gap_seconds=4,
+        max_gap_seconds=10, image_messages=0, face_messages=0, text_only_messages=5, same_content_max=5)
+    monitor.store.db.close()
+
+
+def test_flood_and_repeat_have_separate_rhythm_and_no_extra_evidence(tmp_path):
+    monitor = Monitor(config(tmp_path, repeat_count=5, flood_count=10))
+    now = time.time()
+    for i in range(10):
+        monitor.ingest(event(str(i), '[CQ:face,id=1]', stamp=now+i), now+i)
+    monitor.ingest(event('link', '加群领福利', user=2, stamp=now+10), now+10)
+    rows = {r['rule']: r for r in review_payload(case_rows(monitor.store))['candidates']}
+    for rule, count in [('repeat', 5), ('flood', 10)]:
+        rhythm = rows[rule]['rhythm']
+        assert rhythm['face_messages']==rhythm['longest_run']==len(rows[rule]['evidence'])==count
+        assert rhythm['same_content_max']==count
+        assert rhythm['span_seconds']==count-1 and rhythm['other_messages']==0
+    assert 'rhythm' not in rows['ad']
+    assert 'longest_run' not in review_instructions([rows['ad']])
+    assert 'longest_run' in review_instructions(list(rows.values()))
     monitor.store.db.close()
 
 

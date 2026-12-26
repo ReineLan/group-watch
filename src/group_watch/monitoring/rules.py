@@ -31,7 +31,7 @@ LIMITATIONS = ['图片/语音/视频不下载、不逐条查看、不发送给 A
 PATTERNS = {
     'conflict': r'孝子|结晶|狗粉|脑残粉|粉丝.{0,12}(?:滚|垃圾|废物)',
     'negative_claim': r'(兰音|兰兰|兰兔).{0,30}(黑料|塌房|私联|圈钱|骗钱|实锤|出轨|疑似|听说)',
-    'ad': r'群号|群聊邀请|扫码(?:进|加)群|刷单|返利|日赚|内部名额|保证收益|稳赚|(?:进群|入群|加群).{0,12}(?:领取|福利|资源|免费|私聊|私信|扫码|\d{5,})|(?:领取|福利|资源|免费|私聊|私信).{0,12}(?:进群|入群|加群)|加(?:微信|[Vv]信|[Vv]x)',
+    'ad': r'群聊邀请|扫码(?:进|加)群|刷单|返利|日赚|内部名额|保证收益|稳赚|(?:进群|入群|加群).{0,12}(?:领取|福利|资源|免费|私聊|私信|扫码|\d{5,})|(?:领取|福利|资源|免费|私聊|私信).{0,12}(?:进群|入群|加群)|加(?:微信|[Vv]信|[Vv]x)',
     'scam': r'官方.{0,12}(?:收款|收费|转账)|(?:集资|借[款钱]).{0,10}(?:给我|转我|借我|扫码|群内|大家|私聊|收款)|收款码|内部名额|保证收益|稳赚|验证码.{0,10}(?:给我|发我)',
     'vulgar': r'约炮|裸聊|黄片|卖淫|强奸|做爱|成人视频|(?:发|看|要|求|资源|分享).{0,6}(?:色情|黄片)',
     'snowluma': r'^snowluma状态.{0,12}版本:.{0,24}平台:.{0,24}运行时长:',
@@ -40,8 +40,16 @@ PATTERNS = {
 COMPILED = {k: re.compile(v, re.I) for k, v in PATTERNS.items()}
 AD_LINK_HOSTS = ('bilibili.com', 'b23.tv', 'douyin.com', 'qzone.qq.com', 'qq.com',
                  'xiaohongshu.com', 'xhslink.cn', '114514.tv')
-LINK = re.compile(r'(?:https?://|www\.)[^\s]+', re.I)
-AD_CTA = re.compile(r'进群|入群|加群|领取|福利|资源|免费|私聊|私信|扫码|加(?:微信|[Vv]信|[Vv]x)')
+LINK = re.compile(r'(?:https?://|www\.)[^\s【】<>]+', re.I)
+LINK_BREAKS = str.maketrans(dict.fromkeys('，。！？；、', ' '))
+TITLED_SHARE = re.compile(r'【[^【】\r\n]+】\s*(https://b114514\.tv/[a-zA-Z0-9]{7})(?=\s|$)')
+AD_CTA = re.compile(r'进群|入群|加群|领取|福利|资源|免费|私聊|私信|扫码|加我|下单|付款|购买|加(?:微信|v信|vx)')
+GROUP_NUMBER = re.compile(
+    r'群号[^。!?;]{0,12}\d{5,}|(?<!\d)\d{5,}(?!\d)[^。!?;]{0,12}群号'
+    r'|(?:求|谁有|谁知道|想要|给个|给我|发我|发个|发下|发一下|分享|告诉我|私聊|私信|加群)[^。!?;]{0,8}群号'
+    r'|群号[^。!?;]{0,6}(?:多少|在哪|哪里|是什么|谁有|有吗|发我|发下|发一下|发给|发出来|给我|私聊|私信|进群|加群|扫码)'
+    r'|群号[是呢啊呀]?\?'
+)
 CLAUSE_BREAK = re.compile(r'[,，。!！?？;；\r\n]')
 SENTENCE_BREAK = re.compile(r'[。!！?？;；\r\n]')
 TRADE_ACTION = r'接单|下单|报价|收款|扫码付款|加我|私聊我|私信我'
@@ -87,6 +95,12 @@ MEDIA_PLACEHOLDERS = frozenset({'[图片]'})
 REPLY_REACTION = re.compile(r'(?:哇|啊|哦|这|也|真的|看着|看起来|看上去|感觉|好|很|太|真)*'
                             r'(?:好吃|想吃|好香|香|可爱|漂亮|好看|好棒|谢谢(?:你)?|赞|好吃诶)'
                             r'(?:啊|呀|哇|呢|诶|了|欸|喔|捏|哈|耶|哦)*[!！。~～]*')
+QUOTED_GREETING = re.compile(
+    r'(?:兰音|兰兰|兰兔|兔兔)?[,、]?'
+    r'(?:好耶|好哇|收到|辛苦了|注意身体|好好休息|早安|早上好|午安|中午好|下午好|晚上好|晚安|好梦'
+    r'|(?:生日|新年|春节|元旦|圣诞|冬至|中秋|端午)快乐)'
+    r'(?:兰音|兰兰|兰兔|兔兔)?[呀啊啦哇哦呢捏~!。]*'
+)
 POST_REFERENCE = re.compile(r'(?:你)?(?:刚才|刚刚|刚|之前|前面|上面)?(?:发|贴|晒|分享)的(?:那[个张份条])?'
                             r'(午饭|晚饭|早饭|午餐|晚餐|早餐|饭|照片|图片|图)')
 
@@ -101,18 +115,39 @@ def system_message(msg):
     return text.startswith(SYSTEM_PREFIXES) or any(marker in text for marker in SYSTEM_MARKERS)
 
 
-def link_hosts(text):
-    hosts = set()
-    for raw in LINK.findall(text):
+def unknown_links(text):
+    """Keep URL boundaries and case-sensitive paths intact. Never resolve links."""
+    text = unicodedata.normalize('NFKC', html.unescape(text).translate(LINK_BREAKS))
+    text = ''.join(c for c in text if unicodedata.category(c) != 'Cf')
+    shares = {m.start(1) for m in TITLED_SHARE.finditer(text)}
+    for match in LINK.finditer(text):
+        raw = match.group().rstrip('.,;!)）')
         if not raw.lower().startswith(('http://', 'https://')):
             raw = 'http://' + raw
         try:
-            host = (urlsplit(raw).hostname or '').lower().strip('.')
+            url = urlsplit(raw)
+            host = (url.hostname or '').lower().rstrip('.')
+            port = url.port
         except ValueError:
             continue
-        if host:
-            hosts.add(host)
-    return hosts
+        if host and not allowed_link(host):
+            yield (host, port, url.path or '/', url.query), match.start() in shares
+
+
+def link_ad(msg, visible_text, text, recent):
+    if '://' not in text and 'www.' not in text:
+        return False
+    links = list(unknown_links(visible_text))
+    if not links:
+        return False
+    if AD_CTA.search(text):
+        return True
+    # A titled short video share alone is weak evidence, even in a group relay.
+    targets = {key for key, titled in links if not titled}
+    return bool(targets) and any(
+        key in targets for row in recent if row['user_id'] != msg['user_id']
+        for key, _ in unknown_links(readable_message(row)['text'])
+    )
 
 
 def allowed_link(host):
@@ -199,6 +234,10 @@ def clear_mention_reply(msg, earlier, quoted, references):
     text = normalize(msg['text'])
     if quoted and REPLY_REACTION.fullmatch(text):
         return True
+    if (len(quoted) == 1 and references == {quoted[0]['message_id']}
+            and set(msg.get('media', ())) <= {'reply', 'face'}
+            and QUOTED_GREETING.fullmatch(text)):
+        return True
     reference = POST_REFERENCE.match(text)
     if not reference or not REPLY_REACTION.fullmatch(text[reference.end():].lstrip('，,:：')):
         return False
@@ -283,44 +322,35 @@ def readable_message(msg):
     return {**msg, 'text': text}
 
 
-def segment_file_id(data):
-    return str(data.get('file') or data.get('file_id') or data.get('emoji_id') or data.get('id') or '')
+def media_key(segment):
+    """Opaque media identifiers are case-sensitive. A reply ID identifies a post."""
+    if not isinstance(segment, dict):
+        return None
+    kind, data = segment.get('type'), segment.get('data')
+    if kind not in ('image', 'face', 'mface', 'sticker', 'video', 'record', 'file') or not isinstance(data, dict):
+        return None
+    for field in ('file', 'file_id', 'emoji_id', 'id'):
+        value = data.get(field)
+        if type(value) in (str, int):
+            fid = str(value).strip()
+            if fid and len(fid) <= 256 and '://' not in fid:
+                return kind, fid
+    return None
 
 
-def repeat_text(msg):
-    """Signature for duplicate detection; empty when there is nothing comparable.
-
-    Text compares by content. Media segments contribute a type:id token —
-    QQ supplies a stable file id for stickers and images, so the same media
-    counts as a repeat while id-less media stays invisible as before.
-    Cards keep their readable summary through the message text fallback.
-    """
-    segments = msg.get('segments')
-    if isinstance(segments, list) and segments:
-        pieces = []
-        for segment in segments[:200]:
-            if not isinstance(segment, dict):
-                continue
-            kind, data = segment.get('type'), segment.get('data')
-            if not isinstance(data, dict):
-                continue
-            if kind == 'text':
-                pieces.append(str(data.get('text') or ''))
-            else:
-                fid = segment_file_id(data)
-                if fid:
-                    pieces.append(f'|{kind}:{fid}|')
-        value = ''.join(pieces) if pieces else (msg.get('text') or '')
-    else:
-        value = msg.get('text') or ''
-    plain = normalize(value)
-    return '' if plain in MEDIA_PLACEHOLDERS else plain
+def repeat_key(msg):
+    """Compare rendered text separately from the ordered, exact media keys."""
+    plain = normalize(msg.get('text') or '')
+    if plain in MEDIA_PLACEHOLDERS:
+        plain = ''
+    media = tuple(key for s in (msg.get('segments') or ())[:200] if (key := media_key(s)))
+    return (plain, media) if plain or media else None
 
 
 def detect(cfg, msg, recent):
     if system_message(msg):
         return {}
-    plain = repeat_text(msg)
+    signature = repeat_key(msg)
     visible_text = readable_message(msg)['text']
     text = normalize(visible_text)
     clauses = [normalize(clause) for clause in CLAUSE_BREAK.split(visible_text)]
@@ -336,21 +366,17 @@ def detect(cfg, msg, recent):
     if attack:
         rule, evidence = attack
         hits[rule] = evidence
-    if 'ad' not in hits and any(TRADE_AD.search(normalize(sentence)) for sentence in SENTENCE_BREAK.split(visible_text)):
+    if 'ad' not in hits and (
+        ('群号' in text and GROUP_NUMBER.search(text))
+        or any(TRADE_AD.search(normalize(s)) for s in SENTENCE_BREAK.split(visible_text))
+        or link_ad(msg, visible_text, text, recent)
+    ):
         hits['ad'] = [msg['message_id']]
-    # A normal link is not an ad. Only unknown hosts with a call to action or mass forwarding qualify.
-    unknown = {host for host in link_hosts(text) if not allowed_link(host)}
-    if unknown and 'ad' not in hits:
-        users = {msg['user_id']}
-        users.update(x['user_id'] for x in recent
-                     if any(host in unknown for host in link_hosts(normalize(readable_message(x)['text']))))
-        if AD_CTA.search(text) or len(users) >= 2:
-            hits['ad'] = [msg['message_id']]
     fast = [x for x in own if x['time'] >= msg['time'] - cfg.flood_seconds]
     if len(fast) >= cfg.flood_count:
         hits['flood'] = [x['message_id'] for x in fast[-30:]]
     # Identical media share a file-id signature; media without ids never look alike.
-    repeated = [x for x in own if plain and repeat_text(x) == plain]
+    repeated = [x for x in own if signature and repeat_key(x) == signature]
     if len(repeated) >= cfg.repeat_count:
         hits['repeat'] = [x['message_id'] for x in repeated[-30:]]
     if str(cfg.protected_qq) in text or privacy_signal(clauses, msg['mentions']):
