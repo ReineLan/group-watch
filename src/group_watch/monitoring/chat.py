@@ -121,6 +121,7 @@ class CaseAssets:
         self.raw=AssetCache(root,retained=presentation.retained_assets)
         self.root=self.raw.root
         self.active=ContextVar('case-resource',default=None)
+        self.retry_media=ContextVar('retry-case-media',default=False)
         self.inflight={}
 
     async def image(self,url,position=None,kind='image'):
@@ -135,8 +136,12 @@ class CaseAssets:
         if not db.execute('SELECT 1 FROM cases WHERE id=?',(case,)).fetchone(): return ''
         row=db.execute('SELECT * FROM case_resources WHERE case_id=? AND position=?',(case,key)).fetchone()
         if row and row['source']==url and row['status']!=0:
-            if row['status']==2 or row['url'] and (self.root/Path(row['url']).name).is_file():
-                return row['url'] or ''
+            if row['status']==2:
+                if not self.retry_media.get() or kind not in ('image','face'):
+                    return ''
+                self.raw.failed.pop(hashlib.sha256(url.encode()).hexdigest(), None)
+            elif row['url'] and (self.root/Path(row['url']).name).is_file():
+                return row['url']
         with db:
             db.execute('INSERT INTO case_resources VALUES(?,?,?,?,0,NULL,NULL) ON CONFLICT(case_id,position) DO UPDATE SET source=excluded.source,status=0,at=NULL,url=NULL',
                        (case,key,kind,url))
@@ -270,7 +275,8 @@ class ChatPresentation:
         self.dresses[str(user)]=(time.time(),result,pendant_source)
         return result
 
-    async def context(self,case,refresh=False):
+    async def context(self,case,refresh=False,*,retry_media=False):
+        retry_token=self.assets.retry_media.set(retry_media)
         token=self.assets.active.set(case['id'])
         try:
             # A stale QQ message must not leave the whole review waiting indefinitely.
@@ -286,6 +292,7 @@ class ChatPresentation:
 
         finally:
             self.assets.active.reset(token)
+            self.assets.retry_media.reset(retry_token)
 
     async def _context(self,case,refresh=False):
         key=case['id']

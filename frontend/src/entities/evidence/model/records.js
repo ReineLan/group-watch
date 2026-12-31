@@ -13,6 +13,16 @@ export function filterRecords(records, profiles, filters, view, groups=[]) {
 export const blankFilters = () => ({search:'',group:'',type:'',start:'',end:'',status:'',image:''})
 export const recordRemarks = (record={}) => String(record.notes??'').trim()
 export function parsePeople(text){return text.split(/\r?\n/).map(x=>x.trim()).filter(Boolean).map(line=>{const [account,...name]=line.split(/[\s,，\t]+/);return {member_id:account,nickname:name.length?name.join(' '):null}})}
+export function registrationCategories(rules,current){
+  return [...new Set([...rules.map(rule=>rule.reason),'重复内容刷屏',current].filter(Boolean))]
+}
+export function registrationPeople(people,draft){
+  if(!draft?.case_id)return people
+  const matches=people.filter(person=>person.member_id&&person.group_id&&
+    String(person.member_id)===String(draft.member_id)&&String(person.group_id)===String(draft.group_id))
+  if(matches.length!==1)throw new Error('识别结果无法唯一对应线索的群聊和账号。已保留原表单，请人工核对。')
+  return matches
+}
 export function buildRecordPayload(form, uploads, initialDecision, batchText) {
   const fields=['id','member_id','group_id','nickname','card','event_date','reason','punishment','penalty_text','operator','notes','occurrence']
   const body=Object.fromEntries(fields.filter(key=>key in form).map(key=>[key,form[key]]));body.images=uploads.map(({preview,...item})=>item)

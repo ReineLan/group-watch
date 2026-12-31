@@ -2,7 +2,7 @@
 import {computed,ref,watch} from 'vue'
 import {useWorkspace} from '../../../entities/monitor/model/workspace.js'
 import {useEvidence} from '../../../entities/evidence/model/state.js'
-import {caseDraft,cachedChatShot,cacheChatShot,reviveChatShot} from '../model/cases.js'
+import {caseDraft,captureChatShot,cachedChatShot,cacheChatShot,reviveChatShot} from '../model/cases.js'
 import {states,time} from '../../../shared/lib/format.js'
 import ChatContext from './ChatContext.vue'
 import AppIcon from '../../../shared/ui/AppIcon.vue'
@@ -16,9 +16,18 @@ const labels={face:'QQ 表情',reply:'引用消息',image:'图片 · 未识别�
 function media(types){return [...new Set(types)].map(t=>(labels[t]||'其他消息附件')+(types.filter(x=>x===t).length>1?' ×'+types.filter(x=>x===t).length:''))}
 function selected(m){return props.item.evidence.includes(m.message_id)&&m.user_id===props.item.user_id}
 function record(){
- const value=caseDraft(props.item,status.value?.policies),cached=cachedChatShot(props.item.id)
+ const value=caseDraft(props.item,status.value?.policies)
+ const cached=cachedChatShot(value.case_id)
  if(cached)value.images=[reviveChatShot(cached)]
- else value.pendingShot=(chat.value?.snapshot?.()||Promise.resolve(null)).then(shot=>{if(shot)cacheChatShot(props.item.id,shot);return shot}).catch(e=>{console.warn('聊天截图生成失败',e);return null})
+ else {
+  const capture=async retry=>{
+   const shot=await captureChatShot(signal=>chat.value.snapshot({retry,signal}))
+   if(shot)cacheChatShot(value.case_id,shot)
+   return shot
+  }
+  value.pendingShot=capture(false)
+  value.retryShot=()=>capture(true)
+ }
  draft.value=value;location.hash='overview'
 }
 async function decide(resolution){if(busy.value)return;busy.value=true;try{await api('/api/cases/'+encodeURIComponent(props.item.id)+'/decision',{resolution,note:resolution==='dismissed'?dismissReason.value:undefined});dismissing.value=false;notify(resolution==='dismissed'?'已排除这条线索':resolution?'已保存':'已恢复为待办');await loadStatus();emit('saved')}catch(e){notify(e.message)}finally{busy.value=false}}

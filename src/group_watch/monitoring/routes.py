@@ -58,12 +58,16 @@ def install(app, cfg, monitor, chat, auth, started, evidence=None):
                     open_cases=monitor.store.db.execute(f"SELECT count(*) FROM cases WHERE resolution='' AND {MONITORED_CASE}").fetchone()[0])
 
 
+    @app.post('/api/cases/{case_id}/context')
     @app.get('/api/cases/{case_id}/context')
     async def chat_context(case_id: str, request: Request):
         if not auth.authenticated(request): raise HTTPException(401, '请刷新工作台')
         rows=monitor.store.cases('id=?',(case_id,),1)
         if not rows: raise HTTPException(404, '线索不存在')
-        try: return await chat.context(rows[0])
+        try:
+            if request.method == 'POST':
+                return await chat.context(rows[0], refresh=True, retry_media=True)
+            return await chat.context(rows[0])
         except LookupError: raise HTTPException(404, '线索不存在') from None
 
 

@@ -21,6 +21,34 @@ def test_invalid_primary_uses_160_fallback(monkeypatch):
     def download(url):calls.append(url);return b'bad' if len(calls)==1 else PNG
     monkeypatch.setattr('group_watch.evidence.profiles.download',download)
     assert download_avatar('12345')==(PNG,'.png') and 'spec=160' in calls[1]
+def test_manual_context_retry_fetches_failed_message_media_only(tmp_path):
+    async def run():
+        store = Store(tmp_path/'watch.db')
+        case = saved_case(store)
+        chat = ChatPresentation(monitor(store), tmp_path/'assets')
+        calls = []
+        def respond(req):
+            calls.append(req.url.host)
+            return httpx.Response(200, content=PNG)
+        with store.db:
+            for position, kind, url in [
+                ('user:12345:avatar', 'avatar', 'https://q1.qlogo.cn/g?b=qq&nk=12345&s=100'),
+                ('message:1:part:0', 'image', 'https://gchat.qpic.cn/evidence'),
+            ]:
+                store.db.execute('INSERT INTO case_resources VALUES(?,?,?,?,2,NULL,NULL)', (case['id'], position, kind, url))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            chat.assets.raw.client = client
+            original = await chat.context(case)
+            assert not original['messages'][0]['parts'][0]['url']
+            assert calls == ['q.qlogo.cn']  # Initial portrait fallback.
+            calls.clear()
+            retried = await chat.context(case, refresh=True, retry_media=True)
+            assert retried['messages'][0]['parts'][0]['url'].startswith('/api/chat-assets/')
+            assert calls == ['gchat.qpic.cn']
+        store.db.close()
+    asyncio.run(run())
+
+
 def test_pending_resources_survive_restart_and_missing_files_are_reloaded(tmp_path):
     async def run():
         store=Store(tmp_path/'watch.db');case=saved_case(store);calls=[]

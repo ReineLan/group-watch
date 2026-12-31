@@ -2,9 +2,9 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {effectScope, nextTick, ref} from 'vue'
 import {createApi} from '../src/shared/api/client.js'
-import {blankFilters, buildRecordPayload, filterRecords, sameMember, recordRemarks} from '../src/entities/evidence/model/records.js'
+import {registrationCategories,registrationPeople,blankFilters, buildRecordPayload, filterRecords, sameMember, recordRemarks} from '../src/entities/evidence/model/records.js'
 import {csvText} from '../src/shared/lib/format.js'
-import {useCases,caseDraft} from '../src/pages/events/model/cases.js'
+import {useCases,caseDraft,captureChatShot} from '../src/pages/events/model/cases.js'
 import {useQuery} from '../src/pages/evidence/model/query.js'
 import {backdropDismiss} from '../src/shared/lib/backdrop.js'
 import {readFileSync} from 'node:fs'
@@ -98,7 +98,41 @@ test('record search uses only account-matched snapshots and combines image/group
 test('case conversion carries source and only this member’s selected evidence into the draft',()=>{
   const draft=caseDraft({id:'case',rule:'flood',user_id:123,group_id:100000001,created:1,evidence:['m1','m2'],context:[{message_id:'m1',user_id:123,name:'成员',text:'目标证据',time:1},{message_id:'m2',user_id:456,text:'旁人上下文',time:1}]},{flood:['刷屏']})
   assert.equal(draft.source,undefined);assert.equal(draft.member_id,'123')
-  assert.match(draft.reason,/目标证据/);assert.doesNotMatch(draft.notes,/旁人上下文/)
+  assert.equal(draft.reason,"刷屏");assert.match(draft.notes,/目标证据/);assert.doesNotMatch(draft.notes,/旁人上下文/)
+})
+test('case date follows the latest selected sender message in Shanghai across New Year',()=>{
+ const midnight=Date.parse('2027-01-01T00:12:00+08:00')/1000
+ const draft=caseDraft({id:'case',rule:'repeat',user_id:-123,group_id:-456,created:midnight-86400,
+  evidence:['1','2','3'],context:[
+   {message_id:1,user_id:'-123',time:midnight},
+   {message_id:2,user_id:-123,time:midnight-86400},
+   {message_id:3,user_id:-456,time:midnight+86400},
+   {message_id:4,user_id:-123,time:midnight+86400},
+  ]},{repeat:['重复内容刷屏']})
+ assert.equal(draft.event_date,'2027-01-01')
+ assert.equal(draft.member_id,'-123')
+ assert.equal(draft.reason,'重复内容刷屏')
+})
+test('registration offers repeat once even without a matching handling rule',()=>{
+  assert.deepEqual(registrationCategories([],''),['重复内容刷屏'])
+  assert.deepEqual(registrationCategories([{reason:'重复内容刷屏'}],'重复内容刷屏'),['重复内容刷屏'])
+})
+test('case analysis requires exactly one matching signed account and group',()=>{
+  const draft={case_id:'a',member_id:'-123',group_id:-456}
+  const target={member_id:'-123',group_id:'-456'}
+  const other={member_id:'123',group_id:'-456'}
+  for(const people of [[other],[{...target,member_id:''}],[{...target,group_id:'456'}],[target,target]]){
+    assert.throws(()=>registrationPeople(people,draft),/人工核对/)
+  }
+  assert.deepEqual(registrationPeople([other,target],draft),[target])
+  assert.deepEqual(registrationPeople([other,target],null),[other,target])
+})
+test('screenshot timeout aborts requests and releases the editor even if capture never settles',async()=>{
+  let signal
+  assert.equal(await captureChatShot(s=>{signal=s;return new Promise(()=>{})},5),null)
+  assert.equal(signal.aborted,true)
+  assert.equal(await captureChatShot(()=>Promise.reject(new Error('missing image'))),null)
+  assert.equal(await captureChatShot(async()=>'retry'),'retry')
 })
 test('a superseded case request cannot overwrite newer filters',async()=>{
   const requests=[],scope=effectScope();let cases

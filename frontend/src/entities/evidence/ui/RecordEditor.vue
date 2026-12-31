@@ -6,7 +6,7 @@ import SuggestBox from '../../../shared/ui/SuggestBox.vue'
 import SelectBox from '../../../shared/ui/SelectBox.vue'
 import {useSession} from '../../../shared/api/session.js'
 import {useEvidence} from '../model/state.js'
-import {buildRecordPayload,recordRemarks} from '../model/records.js'
+import {buildRecordPayload,recordRemarks,registrationCategories,registrationPeople} from '../model/records.js'
 import {localDate,localUrl} from '../../../shared/lib/format.js'
 import {registrationDate} from '../model/registrationDate.js'
 const props=defineProps({open:Boolean,record:Object,batch:Boolean,draft:Object}),emit=defineEmits(['close','saved'])
@@ -15,10 +15,30 @@ const previewImage=ref(null)
 const form=reactive({}),uploads=ref([]),batchText=ref(''),busy=ref(false),error=ref(''),files=ref(),dragging=ref(false)
 const groupOptions=computed(()=>groups.value)
 const groupSelectOptions=computed(()=>groupOptions.value.map(group=>({value:group,label:groupLabel(group)})))
-const categoryOptions=computed(()=>[...new Set([...rules.value.map(rule=>rule.reason),form.reason].filter(Boolean))])
+const categoryOptions=computed(()=>registrationCategories(rules.value,form.reason))
 const analyzing=ref(false),analysisError=ref(''),aiRows=ref([]),personIndex=ref(0)
 const analysis=computed(()=>aiRows.value[personIndex.value]?.analysis)
-const dateEdited=ref(false)
+const dateEdited=ref(false),shotPending=ref(false),shotError=ref('')
+const resolving=ref(false),resolveWarning=ref('')
+const saveDisabled=computed(()=>busy.value||analyzing.value||shotPending.value||resolving.value||!!(shotError.value&&!uploads.value.length))
+let shotReady
+function attachShot(pending){
+ const at=session
+ shotPending.value=true
+ shotError.value=''
+ shotReady=pending.then(shot=>{
+  if(at!==session)return
+  shotPending.value=false
+  if(shot)uploads.value.unshift(shot)
+  else shotError.value='聊天截图生成失败或候选消息图片不完整，请重试或手动补图后保存。'
+ })
+}
+function retryShot(){
+ if(shotPending.value||busy.value||analyzing.value||uploads.value.length>=8)return
+ attachShot(props.draft.retryShot())
+ analyzeImages()
+}
+const blankNickname=value=>typeof value==='string'&&/^[\s\p{Cf}\u115f\u1160\u2800\u3164\uffa0]*$/u.test(value)
 let analysisController
 let initialDecision='',session=0
 function resolveGroup(value){
@@ -30,7 +50,7 @@ function resolveGroup(value){
 }
 let resolveTimer,resolveSeq=0
 function cancelResolve(){
- resolveSeq++;clearTimeout(resolveTimer)
+ resolveSeq++;clearTimeout(resolveTimer);resolving.value=false;resolveWarning.value=''
 }
 function queueResolve(){
  cancelResolve()
@@ -39,14 +59,18 @@ function queueResolve(){
  if(!props.open||props.batch||busy.value||analyzing.value||!group||(!account&&!name))return
  if(account&&!(group.startsWith('-')?/^-?[1-9]\d{0,18}$/:/^[1-9]\d{4,11}$/).test(account))return
  const seq=resolveSeq
+ resolving.value=true
  resolveTimer=setTimeout(async()=>{
   try{
    const {member}=await api('/api/registration/resolve-member',{group_id:group,name,account})
-   if(!member||!props.open||seq!==resolveSeq)return
+   if(!props.open||seq!==resolveSeq)return
+   if(!member){resolveWarning.value='未能核实成员资料，请人工核对后保存。';return}
    form.member_id=member.member_id
    form.card=member.card??null
    if(member.nickname!=null)form.nickname=member.nickname
-  }catch{/* 自动补全失败仍可手动填写账号 */}
+  }catch{
+   if(seq===resolveSeq)resolveWarning.value='成员资料查询失败，请人工核对后保存。'
+  }finally{if(seq===resolveSeq)resolving.value=false}
  },400)
 }
 function editAccount(event){
@@ -92,11 +116,12 @@ watch(()=>props.open,open=>{
  form.group_id=resolveGroup(form.group_id)
  if(form.operator==='原表未记载')form.operator=''
  uploads.value=(props.record?.images||props.draft?.images||[]).map(i=>({...i}));batchText.value='';error.value=''
- const pendingShot=props.draft?.pendingShot,at=session
- if(pendingShot)Promise.resolve(pendingShot).then(shot=>{if(shot&&at===session&&uploads.value.length<8)uploads.value.push(shot)})
+ const at=session
+ shotPending.value=false;shotError.value='';shotReady=null
+ if(props.draft?.pendingShot)attachShot(props.draft.pendingShot)
  form.notes=props.record?recordRemarks(props.record):props.draft?.notes||''
  if(props.draft?.autoAnalyze)nextTick(()=>{if(at===session)analyzeImages()})
- else if(form.member_id&&!String(form.nickname??'').trim())queueResolve()
+ else if(form.member_id&&(form.nickname==null||blankNickname(form.nickname)))queueResolve()
  initialDecision=props.record?(props.record.penalty_text||''):'';form.decision_detail=initialDecision
 },{immediate:true})
 
@@ -111,18 +136,36 @@ async function analyzeImages(){
  analyzing.value=true;analysisError.value='';analysisController=controller
  const timer=setTimeout(()=>controller.abort(),300000)
  try{
+  if(shotReady)await shotReady
+  if(current!==session||(shotError.value&&!uploads.value.length))return
   const images=await prepareUploads()
   if(current!==session)return
   const result=await api('/api/registration/analyze',{images:images.map(({name,data})=>({name,data})),case_id:props.draft?.case_id||'',context:form.notes||''},{signal:controller.signal})
   if(current!==session)return
-  aiRows.value=result.people.map(person=>({analysis:{display_name:person.display_name,explanation:person.explanation,decision_detail:person.decision_detail},dateEdited:dateEdited.value,form:{...form,id:'',member_id:person.member_id,nickname:person.nickname,card:person.card??null,group_id:person.group_id,event_date:registrationDate(dateEdited.value?form.event_date:'',person.event_date),reason:person.reason,punishment:form.punishment||person.punishment||'',decision_detail:form.decision_detail||''}}))
+  const draft=props.draft?.case_id?props.draft:null
+  const fixedDate=dateEdited.value?form.event_date:''
+  const people=registrationPeople(result.people,draft)
+  aiRows.value=people.map(person=>{
+   return {
+    analysis:{display_name:person.display_name,explanation:person.explanation,decision_detail:person.decision_detail},
+    dateEdited:dateEdited.value,
+    form:{...form,id:'',member_id:person.member_id,
+     nickname:person.nickname,card:person.card??null,
+     group_id:person.group_id,
+     event_date:registrationDate(fixedDate,person.event_date||draft?.event_date),reason:person.reason||(draft?draft.reason:''),
+     punishment:form.punishment||person.punishment||'',decision_detail:form.decision_detail||''}
+   }
+  })
   personIndex.value=0;Object.assign(form,aiRows.value[0].form)
  }catch(e){if(current===session)analysisError.value=e.name==='AbortError'?'分析已停止或超时，表单内容已保留，可重试。':e.message}
- finally{clearTimeout(timer);if(current===session)analyzing.value=false}
+ finally{clearTimeout(timer);if(current===session){
+  analyzing.value=false
+  if(form.member_id&&(form.nickname==null||blankNickname(form.nickname)))queueResolve()
+ }}
 }
 const imageExtensions={'image/png':'png','image/jpeg':'jpg','image/webp':'webp'}
 function addFiles(list){
- if(busy.value||analyzing.value)return
+ if(busy.value||analyzing.value||shotPending.value)return
  error.value=''
  try{
   for(const file of list){
@@ -155,7 +198,13 @@ function prepareUploads(){
  }))
 }
 async function save(){
- if(busy.value||analyzing.value)return;cancelResolve();busy.value=true;error.value=''
+ if(saveDisabled.value)return
+ const draft=props.draft
+ if(draft?.case_id&&(String(form.member_id)!==String(draft.member_id)||String(form.group_id)!==String(draft.group_id))){
+  error.value='当前账号或群聊与原线索不符。请核对后保存，其他成员请单独登记。'
+  return
+ }
+ cancelResolve();busy.value=true;error.value=''
  try{stashPerson();if(aiRows.value.length>1){const missing=aiRows.value.findIndex(row=>!['group_id','event_date','punishment','reason'].every(key=>String(row.form[key]||'').trim())||!String(row.form.member_id||'').trim());if(missing>=0){selectPerson(missing);throw new Error('请补齐第 '+(missing+1)+' 人的成员、日期和处理决定')}}const images=await prepareUploads();const payload=aiRows.value.length>1?{records:aiRows.value.map(row=>buildRecordPayload(row.form,images,''))}:buildRecordPayload(form,images,initialDecision,props.batch?batchText.value:undefined);const result=await api(props.batch||aiRows.value.length>1?'/api/batch':'/api/records',payload,{evidence:true});const ids=Array.isArray(result.ids)?result.ids.filter(Boolean):(result.id?[result.id]:[]);const caseId=props.record?'':(props.draft?.case_id||'');localStorage.setItem('group-evidence-group',form.group_id);window.dispatchEvent(new Event('workbench-backups-changed'));emit('saved',{id:result.id,ids,caseId});emit('close');if(!caseId)notify('档案已保存');await load().catch(()=>{})}
  catch(e){error.value=e.message}finally{busy.value=false}
 }
@@ -170,20 +219,25 @@ async function save(){
                 </div>
                 <div class="modal-body"><input type="hidden" name="record_id" v-model="form.id" :disabled="busy||analyzing">
                     <section class="entry-section evidence-upload-section">
-                        <div class="section-heading"><h3>图片证据 <small id="ev-upload-count">{{uploads.length}} / 8</small></h3><button v-if="!record&&!batch" type="button" class="button primary small" :disabled="busy||analyzing||(!uploads.length&&!draft?.case_id)" @click="analyzeImages">{{analyzing?'正在识别…':'自动识别'}}</button></div><div class="drop-zone" @click="files.click()"
+                        <div class="section-heading"><h3>图片证据 <small id="ev-upload-count">{{uploads.length}} / 8</small></h3><button v-if="!record&&!batch" type="button" class="button primary small" :disabled="busy||analyzing||shotPending||(!uploads.length&&(!!shotError||!draft?.case_id))" @click="analyzeImages">{{analyzing?'正在识别…':'自动识别'}}</button></div><div class="drop-zone" @click="files.click()"
                             id="ev-drop-zone" :class="{dragover:dragging,populated:uploads.length}" @dragenter.prevent="dragging=true" @dragover.prevent="dragging=true" @dragleave.prevent="dragging=false" @drop.prevent="dragging=false;addFiles($event.dataTransfer.files)" @keydown.enter.self.prevent="files.click()" @keydown.space.self.prevent="files.click()" :tabindex="uploads.length?-1:0" :role="uploads.length?'group':'button'" :aria-label="uploads.length?'证据图片':'上传证据图片'"><input id="ev-file-input"
-                                type="file" ref="files" :disabled="busy||analyzing" @change="addFiles($event.target.files)" accept="image/png,image/jpeg,image/webp" multiple hidden><template v-if="!uploads.length"><EvidenceIcon name="upload"/><strong>点击上传、拖入或直接粘贴图片</strong><span>PNG、JPG、WebP · 每张最多 5 MB</span></template>
+                                type="file" ref="files" :disabled="busy||analyzing||shotPending" @change="addFiles($event.target.files)" accept="image/png,image/jpeg,image/webp" multiple hidden><template v-if="!uploads.length"><EvidenceIcon name="upload"/><strong>{{shotPending?'正在生成聊天截图…':'点击上传、拖入或直接粘贴图片'}}</strong><span>PNG、JPG、WebP · 每张最多 5 MB</span></template>
                         <div v-if="uploads.length" id="ev-upload-previews" class="upload-previews"><div v-for="(image,i) in uploads" :key="i" class="upload-item" @click.stop @keydown.stop><img :src="localUrl(image.preview||image.url)" :alt="image.name" role="button" tabindex="0" aria-label="放大证据图片" @click.stop="previewImage=image" @keydown.enter.prevent="previewImage=image" @keydown.space.prevent="previewImage=image"><button type="button" :disabled="busy||analyzing" :aria-label="'移除 '+image.name" @click.stop="removeUpload(i)" @keydown.stop>×</button></div><button v-if="uploads.length<8" type="button" class="upload-add" :disabled="busy||analyzing" aria-label="添加证据图片" @click.stop="files.click()" @keydown.stop>＋</button></div></div>
 <p v-if="analysisError" class="analysis-error" role="alert">{{analysisError}}</p>
                     </section>
                     <section v-if="analysis" class="registration-analysis" aria-label="识别结果与建议"><p v-if="analysis.display_name"><strong>截图显示名：</strong>{{analysis.display_name}}</p><p v-if="analysis.explanation">{{analysis.explanation}}</p><p v-if="analysis.decision_detail" class="handling-advice"><strong>处理建议：</strong>{{analysis.decision_detail}}</p></section>
                     <div v-if="aiRows.length>1" class="analysis-people"><div role="tablist" aria-label="涉及人员"><button v-for="(row,i) in aiRows" :key="i" type="button" role="tab" :aria-selected="personIndex===i" :class="{active:personIndex===i}" @click="selectPerson(i)">{{i+1}} · {{row.form.nickname||row.analysis.display_name||row.form.member_id||'待确认人员'}}</button></div><button type="button" class="text-link" @click="shareDecision">将本次处理决定用于所有人</button></div>
                     <button v-if="aiRows.length>1" type="button" class="text-link" :disabled="busy||analyzing" @click="removePerson">从本次登记移除当前人员</button>
+                    <p v-if="shotError" role="alert" class="draft-notice">{{shotError}}
+                        <button v-if="draft?.retryShot" type="button" class="text-link" :disabled="busy||analyzing||uploads.length>=8" @click="retryShot">重试截图</button>
+                    </p>
+                    <p v-if="resolving" role="status">正在核对成员资料…</p>
+                    <p v-else-if="resolveWarning" role="alert" class="draft-notice">{{resolveWarning}}</p>
                     <p v-if="draft?.case_id" class="draft-notice">已关联线索原文。核对无误后选择处理决定，再保存。</p><section class="entry-section">
                         <h3>成员与处理</h3>
                         <div class="form-grid" id="ev-single-member" :hidden="batch"><label>成员账号 / QQ<input name="member_id" :value="form.member_id" @input="editAccount" @compositionend="editAccount" :disabled="busy||analyzing"
-                                    maxlength="100" placeholder="输入成员账号"></label><label>昵称<input name="nickname" :value="form.nickname" @input="editNickname" @compositionend="editNickname" :disabled="busy||analyzing" maxlength="100"
-                                    placeholder="自动获取昵称"></label></div>
+                                    maxlength="100" placeholder="输入成员账号"></label><label>昵称<input name="nickname" :value="blankNickname(form.nickname)?'':form.nickname" @input="editNickname" @compositionend="editNickname" :disabled="busy||analyzing" maxlength="100"
+                                    :placeholder="blankNickname(form.nickname)?'（空）':'自动获取昵称'"></label></div>
                         <label class="block-label" id="ev-batch-members-label" :hidden="!batch">成员名单 <em>*</em><textarea
                                 id="ev-batch-members" v-model="batchText" :disabled="busy||analyzing" rows="4" placeholder="每行一人：QQ号 昵称（选填）"></textarea><small>最多 50
                                 人，共用本次事件、处理决定与证据。</small></label>
@@ -196,7 +250,7 @@ async function save(){
                     <p id="ev-form-error" role="alert">{{error}}</p>
                 </div>
                 <div class="modal-footer"><button type="button" class="button close-editor" @click="close">取消</button><button
-                        type="submit" class="button primary" id="ev-save-button" :disabled="busy||analyzing">{{aiRows.length>1?'保存 '+aiRows.length+' 人记录':'保存档案'}}</button></div>
+                        type="submit" class="button primary" id="ev-save-button" :disabled="saveDisabled">{{aiRows.length>1?'保存 '+aiRows.length+' 人记录':'保存档案'}}</button></div>
             </form>
         </ModalDialog>
 <ModalDialog id="ev-editor-lightbox" :open="!!previewImage" label="证据原图" @close="previewImage=null"><template v-if="previewImage"><img :src="localUrl(previewImage.preview||previewImage.url)" alt="证据原图"></template></ModalDialog>

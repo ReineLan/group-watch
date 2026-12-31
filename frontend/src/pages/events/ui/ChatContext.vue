@@ -9,8 +9,12 @@ const rows=computed(()=>data.value?.messages||props.item.context.map(m=>({...m,p
 const selected=m=>String(m.user_id)===String(props.item.user_id)&&props.item.evidence.some(id=>String(id)===String(m.message_id))
 const clockFormat=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false})
 const clock=value=>clockFormat.format(new Date(value*1000))
-let request,stopObserving
-async function load(){request?.abort();const active=new AbortController();request=active;const timer=setTimeout(()=>active.abort(),35000);loading.value=true;error.value='';try{const value=await api('/api/cases/'+encodeURIComponent(props.item.id)+'/context',undefined,{signal:active.signal});if(request===active){data.value=value;emit('portrait',value.messages?.find(m=>String(m.user_id)===String(props.item.user_id)&&m.avatar)||null)}}catch(e){if(request===active)error.value=e.message}finally{clearTimeout(timer);if(request===active)loading.value=false}}
+let request,stopObserving,pending
+function load(retry=false){
+ if(!pending)pending=fetchContext(retry).finally(()=>{pending=null})
+ return pending
+}
+async function fetchContext(retry){request?.abort();const active=new AbortController();request=active;const timer=setTimeout(()=>active.abort(),35000);loading.value=true;error.value='';try{const value=await api('/api/cases/'+encodeURIComponent(props.item.id)+'/context',retry?{}:undefined,{signal:active.signal});if(request===active){data.value=value;emit('portrait',value.messages?.find(m=>String(m.user_id)===String(props.item.user_id)&&m.avatar)||null)}}catch(e){if(request===active)error.value=e.message}finally{clearTimeout(timer);if(request===active)loading.value=false}}
 onMounted(()=>stopObserving=whenNearViewport(context.value,()=>{nearby.value=true;load()}))
 onBeforeUnmount(()=>{stopObserving?.();request?.abort();request=null})
 function trimContext(chat){
@@ -19,8 +23,7 @@ function trimContext(chat){
   const first=picked[0],last=picked[picked.length-1]
   for(let i=Math.max(0,first-3);i<=first;i++)keep.add(i)
   for(let i=last;i<=Math.min(msgs.length-1,last+3);i++)keep.add(i)
-  const middle=picked.slice(1,-1).filter(i=>!keep.has(i))
-  for(const i of middle.slice(0,2))keep.add(i)
+  for(const i of picked)keep.add(i)
  }else for(let i=Math.max(0,msgs.length-8);i<msgs.length;i++)keep.add(i)
  const children=[...chat.children],decision=new Map()
  let index=0
@@ -41,14 +44,35 @@ function trimContext(chat){
  }
  flush(null)
 }
-async function snapshot(){
+let lastWidth
+async function snapshot({retry=false,signal}={}){
  const element=context.value
  if(!element)return null
+ // Navigation hides the events page before the context request may finish.
+ const captureWidth=element.getBoundingClientRect().width||lastWidth
+ lastWidth=captureWidth
  nearby.value=true
- if(!data.value)await load()
- if(error.value)throw new Error(error.value)
+ if(retry||!data.value)await load(retry)
+ signal.throwIfAborted()
+ if(error.value||!data.value)throw new Error('聊天加载失败')
+ const picked=rows.value.filter(selected)
+ const originals=props.item.context.filter(selected)
+ if(!picked.length||originals.some(m=>!picked.some(row=>String(row.message_id)===String(m.message_id))))
+  throw new Error('候选消息缺失')
+ for(const row of picked){
+  const parts=row.parts.filter(part=>['image','face'].includes(part.type))
+  const original=originals.find(m=>String(m.message_id)===String(row.message_id))
+  const expected=original?.segments?.map(part=>part.type)??original?.media??[]
+  for(const kind of ['image','face']){
+   const available=parts.filter(part=>part.type===kind&&part.url).length
+   if(available<expected.filter(type=>type===kind).length||parts.some(part=>part.type===kind&&!part.url))
+    throw new Error('候选消息图片缺失')
+  }
+ }
  await nextTick()
- const blob=await snapshotElement(element,{prepare:chat=>chat.querySelector('.qq-chat')&&trimContext(chat.querySelector('.qq-chat'))})
+ const blob=await snapshotElement(element,{captureWidth,signal,
+  requiredImage:image=>image.matches('.qq-candidate .qq-picture,.qq-candidate .qq-face'),
+  prepare:chat=>chat.querySelector('.qq-chat')&&trimContext(chat.querySelector('.qq-chat'))})
  const preview=await readAsDataURL(blob),ext=blob.type==='image/png'?'png':'webp'
  return {name:'聊天上下文.'+ext,original_name:'聊天上下文.'+ext,type:blob.type,data:preview.split(',')[1],preview}
 }
@@ -57,7 +81,7 @@ defineExpose({snapshot})
 <template>
 <section ref="context" class="qq-context" aria-label="聊天上下文">
  <header class="qq-bar"><span aria-hidden="true">‹</span><strong>{{data?.group_name||item.group_name}}<small v-if="data?.member_count"> ({{data.member_count}})</small></strong><span aria-hidden="true">☰</span></header>
- <p v-if="!nearby" class="qq-notice qq-deferred">滚动到这里时加载聊天上下文</p><p v-else-if="loading" class="qq-notice" role="status">正在读取头像、挂件与消息图片…</p><p v-if="error" class="qq-notice" role="alert">{{error}} <button type="button" @click="load">重试</button></p>
+ <p v-if="!nearby" class="qq-notice qq-deferred">滚动到这里时加载聊天上下文</p><p v-else-if="loading" class="qq-notice" role="status">正在读取头像、挂件与消息图片…</p><p v-if="error" class="qq-notice" role="alert">{{error}} <button type="button" @click="load()">重试</button></p>
  <div v-if="nearby" class="qq-chat">
   <template v-for="(msg,i) in rows" :key="msg.message_id+'-'+i">
    <time v-if="i===0||msg.time-rows[i-1].time>300" class="qq-stamp">{{clock(msg.time)}}</time>

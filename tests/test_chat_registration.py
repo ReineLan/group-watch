@@ -117,6 +117,28 @@ def test_chat_identity_guard_frames_replies_and_cached_portraits(tmp_path):
     asyncio.run(run())
 
 
+def test_registration_converts_case_times_before_ds_and_keeps_suggested_date(tmp_path, monkeypatch):
+    async def run():
+        monitor = Monitor(settings(tmp_path, ds_key=SecretStr('fixture')))
+        case = dict(group_id=100000001, user_id=12345, rule='repeat', evidence=['m'],
+                    context=[dict(message_id='m', user_id=12345, time=1798733554.0)])
+        monkeypatch.setattr(monitor.store, 'cases', lambda *args: [case])
+
+        def respond(request):
+            parts = json.loads(request.content)['messages'][1]['content']
+            sent = json.loads(parts[0]['text'])['case']
+            assert sent['context'][0]['time'] == '2027-01-01T00:12:34+08:00'
+            content = json.dumps({'people': [{'event_date': '2027-01-02', 'explanation': '补录'}]})
+            return httpx.Response(200, json={'choices': [{'finish_reason': 'stop', 'message': {'content': content}}]})
+
+        monitor.client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        result = await analyze(monitor, [], case_id='fixture')
+        assert result['people'][0]['event_date'] == '2027-01-02'
+        assert case['context'][0]['time'] == 1798733554.0
+        await monitor.stop()
+    asyncio.run(run())
+
+
 def test_registration_tools_identity_budget_and_no_save(tmp_path):
     async def run():
         cfg=settings(tmp_path,ds_key=SecretStr('test'),query_calls_hour=2)

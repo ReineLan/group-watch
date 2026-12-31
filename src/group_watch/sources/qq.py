@@ -108,12 +108,15 @@ class Directory:
             return found
         async with asyncio.timeout(4):
             if query.isascii() and query.isdigit() and 5 <= len(query) <= 12:
-                info = await self.qq.call('get_group_member_info', {'group_id':group,'user_id':int(query),'no_cache':True})
-                if isinstance(info, dict) and str(info.get('user_id'))==query and int(info.get('group_id') or group)==group:
-                    self.remember_members(group, [info])
+                await self.refresh_member(group, query)
             elif not self.members.get(group):
                 await self.refresh()
         return matches()
+
+    async def refresh_member(self, group, account):
+        info = await self.qq.call('get_group_member_info', {'group_id':group,'user_id':int(account),'no_cache':True})
+        if isinstance(info, dict) and str(info.get('user_id'))==account and int(info.get('group_id') or group)==group:
+            self.remember_members(group, [info])
 
     async def resolve_targets(self, targets):
         # Explicit user notification settings can select groups or friends, never arbitrary strangers.

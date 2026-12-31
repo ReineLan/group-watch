@@ -1,11 +1,13 @@
 from group_watch.evidence.routes import json_body
 from group_watch.evidence.registration import analyze, RegistrationUnavailable, recommend_decisions
 from group_watch.sources.registry import positive_id
+from group_watch.monitoring.rules import POLICIES
 
 from fastapi import HTTPException, Request
 import asyncio
 import httpx
 import re
+import unicodedata
 
 
 def install(app, monitor, evidence):
@@ -39,10 +41,18 @@ def install(app, monitor, evidence):
                 raise ValueError('昵称无效')
             query = account or name
             identity = monitor.directory.verified_identity(group, account, '' if account else name)
-            if identity is None:
+            nickname = (identity or {}).get('nickname') or ''
+            refresh = group > 0 and account and identity and all(
+                ch.isspace() or unicodedata.category(ch) == 'Cf' or ch in '\u115f\u1160\u2800\u3164\uffa0'
+                for ch in nickname
+            )
+            if identity is None or refresh:
                 try:
                     async with asyncio.timeout(4):
-                        await monitor.directory.tool('find_members', {'group_id': str(group), 'query': query})
+                        if refresh:
+                            await monitor.directory.refresh_member(group, account)
+                        else:
+                            await monitor.directory.tool('find_members', {'group_id': str(group), 'query': query})
                     identity = monitor.directory.verified_identity(group, account, '' if account else name)
                 except Exception:
                     pass
@@ -58,8 +68,10 @@ def install(app, monitor, evidence):
             if not isinstance(images, list) or any(not isinstance(x,dict) for x in images):
                 raise ValueError('图片格式无效')
             rules = evidence.get_rules()
+            categories = [row['reason'] for row in rules]
+            categories.append(POLICIES['repeat'][0])
             result = await analyze(monitor, images, str(body.get('case_id',''))[:100], str(body.get('context',''))[:10000],
-                                   categories=[row['reason'] for row in rules],rules=rules)
+                                   categories=categories, rules=rules)
             return recommend_decisions(result,rules,evidence.get_records())
         except RegistrationUnavailable as exc:
             raise HTTPException(502, str(exc)) from None

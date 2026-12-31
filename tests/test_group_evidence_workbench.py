@@ -97,6 +97,39 @@ def test_mounted_records_images_rules_and_backup(desk):
     assert client.get('/evidence/api/records').json() == []
 
 
+@pytest.mark.parametrize('blank', ['  ', '\u3164'])
+def test_resolve_member_refreshes_blank_cached_qq_nickname(desk, monkeypatch, blank):
+    client, evidence = desk
+    login(client, evidence)
+    directory = client.app.state.monitor.directory
+    directory.members = {100000001: {'12345': {'nickname': blank}}}
+    calls = []
+
+    async def lookup(action, params):
+        calls.append((action, params))
+        return {'user_id': 12345, 'group_id': 100000001, 'nickname': '刷新昵称'}
+
+    monkeypatch.setattr(directory.qq, 'call', lookup)
+    for _ in range(2):
+        response = client.post('/api/registration/resolve-member', json={'group_id': 100000001, 'account': '12345'})
+        assert response.json()['member']['nickname'] == '刷新昵称'
+    assert calls == [('get_group_member_info', {'group_id': 100000001, 'user_id': 12345, 'no_cache': True})]
+
+
+def test_registration_includes_repeat_without_adding_a_penalty_rule(desk, monkeypatch):
+    client, evidence = desk
+    login(client, evidence)
+    before = evidence.get_rules()
+    async def analyze(*args, categories, rules):
+        assert '重复内容刷屏' in categories
+        assert rules == before
+        return {'people': []}
+    monkeypatch.setattr('group_watch.evidence.registration_routes.analyze', analyze)
+    response = client.post('/api/registration/analyze', json={'images': []})
+    assert response.status_code == 200
+    assert evidence.get_rules() == before
+
+
 def test_resolve_member_fills_account_only_for_unique_known_match(desk):
     client, evidence = desk
     login(client, evidence)
